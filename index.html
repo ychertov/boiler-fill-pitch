@@ -177,6 +177,10 @@ h2{margin:0;font:600 15px/1.2 var(--display);letter-spacing:.08em;text-transform
     <input id="sens" type="range" min="6" max="20" step="1">
     <label for="lag">Reaction time <output id="lagOut"></output> s</label>
     <input id="lag" type="range" min="0" max="0.8" step="0.05">
+    <label for="wait">Wait after pouring stops <output id="waitOut"></output> s</label>
+    <input id="wait" type="range" min="0.5" max="4" step="0.1">
+    <label for="pourDb">Pour sound threshold <output id="pourDbOut"></output> dB above the room</label>
+    <input id="pourDb" type="range" min="4" max="20" step="1">
     <label class="chk" for="sound"><input id="sound" type="checkbox"> Beep as the target gets close</label>
     <label class="chk" for="vibrate"><input id="vibrate" type="checkbox"> Vibrate at stop (Android)</label>
   </div>
@@ -285,6 +289,7 @@ const Core = (() => {
 
       const k0 = Math.max(16, Math.floor(this.fmin / this.binHz));
       const k1 = Math.min(nb - 5, Math.ceil(this.fmax / this.binHz));
+      this.k0 = k0; this.k1 = k1;
       let best = -1, bestProm = -Infinity, near = -1, nearProm = -Infinity;
       for (let k = k0; k <= k1; k++) {
         if (!(sm[k] >= sm[k - 1] && sm[k] > sm[k + 1])) continue;
@@ -307,6 +312,47 @@ const Core = (() => {
       this.miss++; if (this.miss > 15) this.prevK = null;
       return { f: null, prom, k };
     }
+    // Sound level inside the search band, in dB (arbitrary reference). Ignores the 3.8 kHz cue beeps.
+    level() {
+      let s = 0;
+      for (let k = this.k0; k <= this.k1; k++) s += this.pow[k];
+      return 10 * Math.log10(s + 1e-18);
+    }
+  }
+
+  // Decides when a pour starts and ends from the sound level alone: learns the room level, waits
+  // for the level to jump, and ends only after it has stayed near the room level for endWait seconds.
+  class PourGate {
+    constructor(o = {}) {
+      this.calib = o.calib || 1.0; this.startDb = o.startDb || 8; this.endWait = o.endWait || 1.5;
+      this.phase = 'calibrating'; this.floor = null; this.samples = [];
+      this.t0 = null; this.loudSince = null; this.quietSince = null; this.tStart = null; this.holdUntil = 0;
+    }
+    push(t, db) {
+      if (this.t0 == null) this.t0 = t;
+      if (this.phase === 'calibrating') {
+        this.samples.push(db);
+        if (t - this.t0 >= this.calib) { this.floor = median(this.samples); this.phase = 'waiting'; }
+        return this.phase;
+      }
+      if (this.phase === 'waiting') {
+        if (db < this.floor) this.floor = 0.95 * this.floor + 0.05 * db;
+        if (db - this.floor >= this.startDb) {
+          if (this.loudSince == null) this.loudSince = t;
+          if (t - this.loudSince >= 0.25) { this.phase = 'pouring'; this.tStart = this.loudSince; this.quietSince = null; }
+        } else this.loudSince = null;
+        return this.phase;
+      }
+      if (this.phase === 'pouring') {
+        if (t < this.holdUntil) { this.quietSince = null; return this.phase; }
+        if (db - this.floor < this.startDb * 0.5) {
+          if (this.quietSince == null) this.quietSince = t;
+          if (t - this.quietSince >= this.endWait) this.phase = 'ended';
+        } else this.quietSince = null;
+      }
+      return this.phase;
+    }
+    resume(t) { this.phase = 'pouring'; this.quietSince = null; this.holdUntil = t + 2; }
   }
 
   // Collects the valid pitch readings of one pour, smooths them and finds where it ended.
@@ -431,7 +477,7 @@ const Core = (() => {
     return { level: 'far', d };
   }
 
-  return { median, makeFFT, PitchTracker, PourTrace, fitTarget, cueFor };
+  return { median, makeFFT, PitchTracker, PourTrace, PourGate, fitTarget, cueFor };
 })();
 // </core>
 </script>
@@ -439,10 +485,10 @@ const Core = (() => {
 <script>
 (function () {
 'use strict';
-const { PitchTracker, PourTrace, fitTarget, cueFor } = Core;
+const { PitchTracker, PourTrace, PourGate, fitTarget, cueFor } = Core;
 const $ = id => document.getElementById(id);
 const KEY = 'boiler-fill-pitch-v1';
-const DEF = { fmin: 100, fmax: 3000, sens: 11, lag: 0.35, sound: true, vibrate: true };
+const DEF = { fmin: 100, fmax: 3000, sens: 11, lag: 0.35, sound: true, vibrate: true, wait: 1.5, pourDb: 8 };
 const isGood = s => s && typeof s.fStop === 'number' && s.fStop > 20 && s.fStop < 20000 && ['low', 'high', 'good'].includes(s.label);
 
 // ---------- storage ----------
@@ -459,7 +505,7 @@ const store = load();
 // ---------- state ----------
 let state = 'idle';           // idle | listening | review
 let ctx = null, stream = null, analyser = null, buf = null, wake = null;
-let tracker = null, trace = null, raf = 0, t0 = 0, lastProc = 0, nextBeep = 0;
+let tracker = null, trace = null, gate = null, raf = 0, t0 = 0, lastProc = 0, nextBeep = 0;
 let review = null, model = null, lastDeleted = null, clearArm = 0, lastSpec = null, curPeak = null;
 
 function refit() { model = store.sessions.length ? fitTarget(store.sessions, store.warm) : null; }
@@ -667,10 +713,15 @@ function tick() {
   lastProc = now;
   analyser.getFloatTimeDomainData(buf);
   const r = tracker.process(buf);
-  trace.push(now, r.f);
+  const phase = gate.push(now, tracker.level());
   lastSpec = { sm: tracker.sm, binHz: tracker.binHz }; curPeak = r.f;
-  $('sigVal').textContent = r.f ? '+' + r.prom.toFixed(0) + ' dB, locked' : (r.prom > 0 ? '+' + r.prom.toFixed(0) + ' dB, below threshold' : 'none');
-  if (trace.ended(now)) { endSession('auto'); return; }
+  const rel = gate.floor == null ? null : tracker.level() - gate.floor;
+  const snd = rel == null ? 'measuring room' : 'sound ' + (rel >= 0 ? '+' : '') + rel.toFixed(0) + ' dB';
+  $('sigVal').textContent = snd + ' · ' + (r.f ? 'pitch +' + r.prom.toFixed(0) + ' dB, locked' : 'no pitch');
+  if (phase === 'calibrating') { setLevel('listening', 'Listening to the room', 'Stay quiet for a second.'); drawSpec(); return; }
+  if (phase === 'waiting') { setLevel('listening', 'Ready to pour', 'Pour whenever you like. I wait for the sound before I start.'); drawSpec(); return; }
+  if (phase === 'ended') { endSession('auto'); return; }
+  trace.push(now, r.f);
 
   const cur = trace.current(now), rate = trace.rate(), tgt = model ? model.mean : null;
   $('pitchNow').textContent = cur ? hz(cur) : '—';
@@ -709,8 +760,9 @@ async function startLive() {
   say('');
   if (!(await openMic())) return;
   trace = new PourTrace(); review = null; lastSpec = null; curPeak = null; nextBeep = 0; lastProc = 0;
+  gate = new PourGate({ startDb: store.settings.pourDb, endWait: store.settings.wait });
   t0 = performance.now();
-  setState('listening'); setLevel('listening', 'Listening', 'Start pouring. Hold the phone near the fill port.');
+  setState('listening'); setLevel('listening', 'Listening to the room', 'Stay quiet for a second.');
   $('pitchNow').textContent = '—'; $('toGo').textContent = '—'; barUpdate(null);
   raf = requestAnimationFrame(tick);
 }
@@ -794,7 +846,7 @@ $('btnResume').onclick = async () => {
   if (!trace) return;
   if (review && review.src === 'file') { say('A recording cannot be resumed. Discard it or mark it.'); return; }
   if (!ctx) { const keep = trace; if (!(await openMic())) return; trace = keep; }
-  const now = (performance.now() - t0) / 1000; trace.holdUntil = now + 2; review = null; nextBeep = 0;
+  const now = (performance.now() - t0) / 1000; trace.holdUntil = now + 2; if (gate) gate.resume(now); review = null; nextBeep = 0;
   setState('listening'); raf = requestAnimationFrame(tick);
 };
 $('fileIn').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) analyzeFile(f); };
@@ -802,15 +854,17 @@ $('fileIn').onchange = e => { const f = e.target.files[0]; e.target.value = ''; 
 // settings
 const S = store.settings;
 $('fmin').value = S.fmin; $('fmax').value = S.fmax; $('sens').value = S.sens; $('lag').value = S.lag; $('sound').checked = S.sound; $('vibrate').checked = S.vibrate;
+$('wait').value = S.wait; $('pourDb').value = S.pourDb;
 function readSettings() {
   const fmin = Math.max(60, Math.min(1500, +$('fmin').value || DEF.fmin)), fmax = Math.max(fmin + 100, Math.min(3400, +$('fmax').value || DEF.fmax));
-  Object.assign(S, { fmin, fmax, sens: +$('sens').value, lag: +$('lag').value, sound: $('sound').checked, vibrate: $('vibrate').checked });
-  $('sensOut').textContent = S.sens; $('lagOut').textContent = S.lag.toFixed(2);
+  Object.assign(S, { fmin, fmax, sens: +$('sens').value, lag: +$('lag').value, sound: $('sound').checked, vibrate: $('vibrate').checked, wait: +$('wait').value, pourDb: +$('pourDb').value });
+  $('sensOut').textContent = S.sens; $('lagOut').textContent = S.lag.toFixed(2); $('waitOut').textContent = S.wait.toFixed(1); $('pourDbOut').textContent = S.pourDb;
+  if (gate) { gate.endWait = S.wait; gate.startDb = S.pourDb; }
   if (tracker) { tracker.fmin = fmin; tracker.fmax = Math.min(fmax, 3400); tracker.minProm = S.sens; }
   persist();
 }
-for (const id of ['fmin', 'fmax', 'sens', 'lag', 'sound', 'vibrate']) $(id).addEventListener('input', readSettings);
-$('sensOut').textContent = S.sens; $('lagOut').textContent = S.lag.toFixed(2);
+for (const id of ['fmin', 'fmax', 'sens', 'lag', 'sound', 'vibrate', 'wait', 'pourDb']) $(id).addEventListener('input', readSettings);
+$('sensOut').textContent = S.sens; $('lagOut').textContent = S.lag.toFixed(2); $('waitOut').textContent = S.wait.toFixed(1); $('pourDbOut').textContent = S.pourDb;
 
 // data
 $('btnCopy').onclick = async () => {

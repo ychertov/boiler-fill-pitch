@@ -77,10 +77,13 @@ h1{margin:0;font:600 15px/1.2 var(--display);letter-spacing:.08em;text-transform
 </style>
 
 <section class="controls" aria-label="Controls">
-  <div class="seg" role="group" aria-label="Boiler temperature">
-    <span>Boiler</span>
-    <button id="coldBtn" type="button" aria-pressed="true">Cold</button>
-    <button id="warmBtn" type="button" aria-pressed="false">Warm</button>
+  <div class="temp">
+    <label for="temp">Boiler start temperature</label>
+    <input id="temp" type="number" inputmode="decimal" step="1" min="-20" max="300">
+    <div class="units" role="group" aria-label="Temperature unit">
+      <button id="unitF" type="button" aria-pressed="true">°F</button>
+      <button id="unitC" type="button" aria-pressed="false">°C</button>
+    </div>
   </div>
   <button id="btnStart" type="button" class="big primary">Start listening</button>
   <button id="btnStop" type="button" class="big primary" hidden>Stop</button>
@@ -104,10 +107,13 @@ h1{margin:0;font:600 15px/1.2 var(--display);letter-spacing:.08em;text-transform
 </section>
 <style>
 .controls{display:flex;flex-direction:column;gap:12px}
-.seg{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--muted)}
-.seg span{margin-right:auto}
-.seg button{min-height:40px;padding:0 16px;border:1px solid var(--line);background:var(--surface);border-radius:10px;cursor:pointer}
-.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.temp{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--muted)}
+.temp label{margin-right:auto}
+.temp input{width:84px;min-height:44px;padding:0 10px;border:1px solid var(--line);border-radius:10px;background:var(--surface);font:500 18px/1 var(--mono);text-align:right}
+.units{display:flex}
+.units button{min-height:44px;padding:0 14px;border:1px solid var(--line);background:var(--surface);cursor:pointer}
+.units button:first-child{border-radius:10px 0 0 10px}.units button:last-child{border-radius:0 10px 10px 0;border-left:0}
+.units button[aria-pressed="true"]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
 .big{min-height:64px;border:0;border-radius:14px;font:600 20px/1 var(--display);letter-spacing:.01em;cursor:pointer;padding:0 14px}
 .primary{background:var(--accent);color:var(--accent-ink)}
 .trio{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
@@ -159,7 +165,7 @@ h2{margin:0;font:600 15px/1.2 var(--display);letter-spacing:.08em;text-transform
 <section class="block" aria-labelledby="hHow">
   <h2 id="hHow">How it works</h2>
   <p class="note">Water pouring into a closed boiler makes the air above it ring, like blowing across a bottle. The shorter that air space gets, the higher the pitch. So pitch follows the water level whatever the starting level or pour speed, and time never enters the model.</p>
-  <p class="note">After each pour you mark it too low, about right or too high. The app finds the pitch where your verdicts flip and tells you to stop there, slightly early to cover your reaction time. A warm boiler rings a few percent higher, so set Cold or Warm before you pour.</p>
+  <p class="note">After each pour you mark it too low, about right or too high. The app finds the pitch where your verdicts flip and tells you to stop there, slightly early to cover your reaction time. Sound travels faster in warm air, so enter the boiler's start temperature and the app corrects every pitch to 20 °C. The app never stops a session by itself: it records until you tap Stop.</p>
   <p class="note">Maker's page lists the Argos boiler at 0.6 L. It gives no fill-port size, so the app cannot predict the pitch and searches a wide band instead.</p>
 </section>
 <style>
@@ -177,7 +183,7 @@ h2{margin:0;font:600 15px/1.2 var(--display);letter-spacing:.08em;text-transform
     <input id="sens" type="range" min="6" max="20" step="1">
     <label for="lag">Reaction time <output id="lagOut"></output> s</label>
     <input id="lag" type="range" min="0" max="0.8" step="0.05">
-    <label for="wait">Wait after pouring stops <output id="waitOut"></output> s</label>
+    <label for="wait">Count the pour as paused after <output id="waitOut"></output> s</label>
     <input id="wait" type="range" min="0.5" max="4" step="0.1">
     <label for="pourDb">Pour sound threshold <output id="pourDbOut"></output> dB above the room</label>
     <input id="pourDb" type="range" min="4" max="20" step="1">
@@ -320,8 +326,9 @@ const Core = (() => {
     }
   }
 
-  // Decides when a pour starts and ends from the sound level alone: learns the room level, waits
-  // for the level to jump, and ends only after it has stayed near the room level for endWait seconds.
+  // Follows the pour from the sound level alone: learns the room level, waits for the level to jump,
+  // and calls the pour paused after the level has stayed near the room level for endWait seconds.
+  // It never ends a session. Louder sound brings it back to pouring.
   class PourGate {
     constructor(o = {}) {
       this.calib = o.calib || 1.0; this.startDb = o.startDb || 8; this.endWait = o.endWait || 1.5;
@@ -347,8 +354,13 @@ const Core = (() => {
         if (t < this.holdUntil) { this.quietSince = null; return this.phase; }
         if (db - this.floor < this.startDb * 0.5) {
           if (this.quietSince == null) this.quietSince = t;
-          if (t - this.quietSince >= this.endWait) this.phase = 'ended';
+          if (t - this.quietSince >= this.endWait) { this.phase = 'quiet'; this.loudSince = null; }
         } else this.quietSince = null;
+      } else if (this.phase === 'quiet') {
+        if (db - this.floor >= this.startDb) {
+          if (this.loudSince == null) this.loudSince = t;
+          if (t - this.loudSince >= 0.25) { this.phase = 'pouring'; this.quietSince = null; }
+        } else this.loudSince = null;
       }
       return this.phase;
     }
@@ -412,9 +424,9 @@ const Core = (() => {
     }
   }
 
-  // Ordered-logit model of your verdicts. Each pour ends at some pitch; the verdict says
-  // whether that pitch was below, inside or above the right zone. Grid posterior over the
-  // centre of the zone (x), a warm-boiler pitch shift (d) and the noise scale (s).
+  // Ordered-logit model of your verdicts. Each pour ends at some pitch, corrected to 20 C; the verdict
+  // says whether that pitch was below, inside or above the right zone. Grid posterior over the
+  // centre of the zone (x) and the noise scale (s).
   const SCALES = [0.01, 0.02, 0.04, 0.08];
   const DEADBAND = 0.015;
   const sig = z => 1 / (1 + Math.exp(-z));
@@ -425,43 +437,42 @@ const Core = (() => {
     else p = sig((u + DEADBAND) / s) - sig((u - DEADBAND) / s);
     return Math.max(p, 1e-12);
   }
-  function fitTarget(sessions, warmNow) {
+  const T_REF = 293.15;
+  const tempOf = s => (typeof s.tempC === 'number' ? s.tempC : (s.warm ? 60 : 20));
+  // Sound travels faster in warmer air, so the resonant pitch scales with sqrt(absolute temperature).
+  const tScale = c => Math.sqrt((273.15 + c) / T_REF);
+  const adjusted = (s, nowC) => s.fStop * tScale(nowC) / tScale(tempOf(s));
+
+  function fitTarget(sessions, nowC) {
     const n = sessions.length; if (!n) return null;
-    const xs = sessions.map(s => Math.log(s.fStop));
-    const wm = sessions.map(s => (s.warm ? 1 : 0));
+    const sn = tScale(nowC);
+    const xs = sessions.map(s => Math.log(s.fStop / tScale(tempOf(s))));
     const med = median(xs);
     const lo = Math.min(...xs) - 0.7, hi = Math.max(...xs) + 0.7;
-    const NX = 240, dx = (hi - lo) / (NX - 1);
-    const dGrid = []; for (let i = -6; i <= 6; i++) dGrid.push(i * 0.02);
-    const logs = [], Ts = [], Ds = [];
+    const NX = 400, dx = (hi - lo) / (NX - 1);
+    const logs = [], Ts = [];
     for (let ix = 0; ix < NX; ix++) {
-      const x = lo + ix * dx;
-      for (const d of dGrid) {
-        const lp = -0.5 * ((x - med) / 0.3) ** 2 - 0.5 * (d / 0.05) ** 2;
-        const ls = [];
-        for (const s of SCALES) {
-          let ll = lp;
-          for (let i = 0; i < n; i++) ll += Math.log(lik(sessions[i].label, xs[i] - d * wm[i] - x, s));
-          ls.push(ll);
-        }
-        const m = Math.max(...ls);
-        logs.push(m + Math.log(ls.reduce((acc, l) => acc + Math.exp(l - m), 0)));
-        Ts.push(x + d * (warmNow ? 1 : 0)); Ds.push(d);
+      const x = lo + ix * dx, lp = -0.5 * ((x - med) / 0.3) ** 2, ls = [];
+      for (const s of SCALES) {
+        let ll = lp;
+        for (let i = 0; i < n; i++) ll += Math.log(lik(sessions[i].label, xs[i] - x, s));
+        ls.push(ll);
       }
+      const m = Math.max(...ls);
+      logs.push(m + Math.log(ls.reduce((acc, l) => acc + Math.exp(l - m), 0)));
+      Ts.push(x);
     }
     const M = Math.max(...logs);
-    const idx = logs.map((_, i) => i).sort((a, b) => Ts[a] - Ts[b]);
     let tot = 0; const w = logs.map(l => { const e = Math.exp(l - M); tot += e; return e; });
-    let mean = 0, dMean = 0;
-    for (let i = 0; i < w.length; i++) { mean += w[i] * Ts[i]; dMean += w[i] * Ds[i]; }
-    mean /= tot; dMean /= tot;
+    let mean = 0; for (let i = 0; i < w.length; i++) mean += w[i] * Ts[i];
+    mean /= tot;
     let v = 0; for (let i = 0; i < w.length; i++) v += w[i] * (Ts[i] - mean) ** 2;
     const sd = Math.sqrt(v / tot);
-    const q = p => { let c = 0; for (const i of idx) { c += w[i] / tot; if (c >= p) return Ts[i]; } return Ts[idx[idx.length - 1]]; };
-    const lows = sessions.filter(s => s.label === 'low').map(s => s.fStop);
-    const highs = sessions.filter(s => s.label === 'high').map(s => s.fStop);
+    const q = p => { let c = 0; for (let i = 0; i < w.length; i++) { c += w[i] / tot; if (c >= p) return Ts[i]; } return Ts[Ts.length - 1]; };
+    const lows = sessions.filter(s => s.label === 'low').map(s => adjusted(s, nowC));
+    const highs = sessions.filter(s => s.label === 'high').map(s => adjusted(s, nowC));
     return {
-      mean: Math.exp(mean), lo: Math.exp(q(0.1)), hi: Math.exp(q(0.9)), sd, dMean, n,
+      mean: Math.exp(mean) * sn, lo: Math.exp(q(0.1)) * sn, hi: Math.exp(q(0.9)) * sn, sd, n,
       nLow: lows.length, nHigh: highs.length, nGood: n - lows.length - highs.length,
       lowMax: lows.length ? Math.max(...lows) : null, highMin: highs.length ? Math.min(...highs) : null
     };
@@ -477,7 +488,7 @@ const Core = (() => {
     return { level: 'far', d };
   }
 
-  return { median, makeFFT, PitchTracker, PourTrace, PourGate, fitTarget, cueFor };
+  return { median, makeFFT, PitchTracker, PourTrace, PourGate, fitTarget, cueFor, adjusted, tempOf, tScale };
 })();
 // </core>
 </script>
@@ -495,9 +506,9 @@ const isGood = s => s && typeof s.fStop === 'number' && s.fStop > 20 && s.fStop 
 function load() {
   try {
     const j = JSON.parse(localStorage.getItem(KEY));
-    if (j && Array.isArray(j.sessions)) return { sessions: j.sessions.filter(isGood), settings: Object.assign({}, DEF, j.settings), warm: !!j.warm };
+    if (j && Array.isArray(j.sessions)) return { sessions: j.sessions.filter(isGood), settings: Object.assign({}, DEF, j.settings), tempC: typeof j.tempC === 'number' ? j.tempC : (j.warm ? 60 : 20), unit: j.unit === 'C' ? 'C' : 'F' };
   } catch (e) { /* storage missing or empty */ }
-  return { sessions: [], settings: Object.assign({}, DEF), warm: false };
+  return { sessions: [], settings: Object.assign({}, DEF), tempC: 20, unit: 'F' };
 }
 function persist() { try { localStorage.setItem(KEY, JSON.stringify(store)); } catch (e) { /* storage blocked */ } }
 const store = load();
@@ -508,7 +519,7 @@ let ctx = null, stream = null, analyser = null, buf = null, wake = null;
 let tracker = null, trace = null, gate = null, raf = 0, t0 = 0, lastProc = 0, nextBeep = 0;
 let review = null, model = null, lastDeleted = null, clearArm = 0, lastSpec = null, curPeak = null;
 
-function refit() { model = store.sessions.length ? fitTarget(store.sessions, store.warm) : null; }
+function refit() { model = store.sessions.length ? fitTarget(store.sessions, store.tempC) : null; }
 
 // ---------- small helpers ----------
 const hz = f => (f == null ? '—' : String(Math.round(f)));
@@ -591,10 +602,10 @@ function drawSpec() {
 
 function drawChart() {
   const P = prep($('chart')); if (!P) return; const { g, w, h, col } = P;
-  const S = store.sessions, L = 46, R = 12, T = 10, B = 20;
+  const S = store.sessions, adj = x => Core.adjusted(x, store.tempC), L = 46, R = 12, T = 10, B = 20;
   g.fillStyle = col.muted; g.textBaseline = 'middle';
   if (!S.length) { g.textAlign = 'center'; g.fillText('Marked pours show up here, one dot each.', w / 2, h / 2); return; }
-  let lo = Math.min(...S.map(s => Math.log(s.fStop))), hi = Math.max(...S.map(s => Math.log(s.fStop)));
+  let lo = Math.min(...S.map(s => Math.log(adj(s)))), hi = Math.max(...S.map(s => Math.log(adj(s))));
   if (model) { lo = Math.min(lo, Math.log(model.lo)); hi = Math.max(hi, Math.log(model.hi)); }
   const pad = Math.max(0.05, (hi - lo) * 0.15); lo -= pad; hi += pad;
   const n = S.length, X = i => (n === 1 ? (L + w - R) / 2 : L + (i / (n - 1)) * (w - L - R - 8) + 4), Y = f => T + (1 - (Math.log(f) - lo) / (hi - lo)) * (h - T - B);
@@ -610,7 +621,7 @@ function drawChart() {
     g.strokeStyle = col.accent; g.setLineDash([5, 4]); g.beginPath(); g.moveTo(L, Y(model.mean)); g.lineTo(w - R, Y(model.mean)); g.stroke(); g.setLineDash([]);
   }
   S.forEach((s, i) => {
-    const x = X(i), y = Y(s.fStop);
+    const x = X(i), y = Y(adj(s));
     g.beginPath(); g.arc(x, y, 6, 0, 7);
     if (s.label === 'good') { g.lineWidth = 3; g.strokeStyle = col.ok; g.stroke(); }
     else { g.fillStyle = s.label === 'low' ? col.low : col.high; g.fill(); }
@@ -647,14 +658,13 @@ function renderModel() {
     else if (model.highMin) t = `Only "too high" so far (lowest ${hz(model.highMin)} Hz), so the target is a guess below it. A "too low" pour will pin it down.`;
     else if (model.lowMax) t = `Only "too low" so far (highest ${hz(model.lowMax)} Hz), so the target is a guess above it. A "too high" pour will pin it down.`;
     else t = `80% range for the stop pitch: ${hz(model.lo)} to ${hz(model.hi)} Hz.`;
-    if (Math.abs(model.dMean) > 0.01 && S.some(s => s.warm) && S.some(s => !s.warm)) t += ` A warm boiler is reading about ${(Math.abs(model.dMean) * 100).toFixed(0)}% ${model.dMean > 0 ? 'higher' : 'lower'}.`;
   }
   $('mBracket').textContent = t;
   const ol = $('sessList'); ol.textContent = '';
   S.slice().reverse().forEach(s => {
     const li = document.createElement('li');
     const when = document.createElement('span'); when.className = 'when';
-    when.textContent = new Date(s.ts).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + (s.warm ? ' · warm' : ' · cold');
+    when.textContent = new Date(s.ts).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + ' · ' + fmtTemp(Core.tempOf(s));
     const h = document.createElement('span'); h.className = 'hz'; h.textContent = hz(s.fStop) + ' Hz';
     const chip = document.createElement('span'); chip.className = 'chip ' + s.label; chip.textContent = s.label === 'good' ? 'right' : s.label;
     const del = document.createElement('button'); del.type = 'button'; del.className = 'del'; del.textContent = '×'; del.setAttribute('aria-label', 'Delete this pour');
@@ -720,7 +730,12 @@ function tick() {
   $('sigVal').textContent = snd + ' · ' + (r.f ? 'pitch +' + r.prom.toFixed(0) + ' dB, locked' : 'no pitch');
   if (phase === 'calibrating') { setLevel('listening', 'Listening to the room', 'Stay quiet for a second.'); drawSpec(); return; }
   if (phase === 'waiting') { setLevel('listening', 'Ready to pour', 'Pour whenever you like. I wait for the sound before I start.'); drawSpec(); return; }
-  if (phase === 'ended') { endSession('auto'); return; }
+  if (phase === 'quiet') {
+    trace.push(now, null);
+    const l = trace.last();
+    setLevel('listening', 'Pour paused', l ? 'Last pitch ' + hz(l.s) + ' Hz. Tap Stop to record it, or keep pouring.' : 'No pitch found yet. Keep pouring, or tap Stop.');
+    $('pitchNow').textContent = l ? hz(l.s) : '—'; $('toGo').textContent = '—'; barUpdate(l ? l.s : null); drawTrace(); drawSpec(); return;
+  }
   trace.push(now, r.f);
 
   const cur = trace.current(now), rate = trace.rate(), tgt = model ? model.mean : null;
@@ -780,7 +795,7 @@ function endSession(why) {
 }
 function renderReview(why) {
   const f = review.fStop;
-  let sub = review.src === 'file' ? 'Taken from the end of the recording.' : (why === 'auto' ? 'Pour ended. Stop pitch measured.' : 'Stopped by you.');
+  let sub = review.src === 'file' ? 'Taken from the end of the recording.' : 'Recorded when you tapped Stop.';
   if (model) {
     const pct = (f / model.mean - 1) * 100;
     sub = `${Math.abs(pct).toFixed(1)}% ${pct >= 0 ? 'above' : 'below'} the ${hz(model.mean)} Hz target. ` + sub;
@@ -790,7 +805,7 @@ function renderReview(why) {
 }
 function addSession(label) {
   if (!review) return;
-  store.sessions.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), ts: Date.now(), fStop: +review.fStop.toFixed(1), label, warm: store.warm, startF: review.startF ? +review.startF.toFixed(1) : null, dur: +review.dur.toFixed(1), src: review.src, trace: trace.compact() });
+  store.sessions.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), ts: Date.now(), fStop: +review.fStop.toFixed(1), label, tempC: store.tempC, startF: review.startF ? +review.startF.toFixed(1) : null, dur: +review.dur.toFixed(1), src: review.src, trace: trace.compact() });
   persist(); refit();
   review = null; trace = null; closeMic(); setState('idle'); setLevel('idle', 'Ready', 'Tap Start, then pour.');
   $('pitchNow').textContent = '—'; $('toGo').textContent = '—'; $('sigVal').textContent = '—';
@@ -827,15 +842,20 @@ async function analyzeFile(file) {
 }
 
 // ---------- wiring ----------
-function syncWarm() {
-  $('coldBtn').setAttribute('aria-pressed', String(!store.warm)); $('warmBtn').setAttribute('aria-pressed', String(store.warm));
+const toDisp = c => (store.unit === 'F' ? c * 9 / 5 + 32 : c);
+const fromDisp = v => (store.unit === 'F' ? (v - 32) * 5 / 9 : v);
+function fmtTemp(c) { return Math.round(toDisp(c)) + (store.unit === 'F' ? '°F' : '°C'); }
+function syncTemp() {
+  $('temp').value = (Math.round(toDisp(store.tempC) * 10) / 10).toString();
+  $('unitF').setAttribute('aria-pressed', String(store.unit === 'F')); $('unitC').setAttribute('aria-pressed', String(store.unit === 'C'));
 }
-function setWarm(v) {
-  store.warm = v; persist(); syncWarm(); refit(); renderModel(); renderReadoutTarget(); redraw();
+function setTemp(c) {
+  store.tempC = c; persist(); refit(); renderModel(); renderReadoutTarget(); redraw();
   if (state === 'review') renderReview('keep');
 }
-$('coldBtn').onclick = () => setWarm(false);
-$('warmBtn').onclick = () => setWarm(true);
+$('temp').addEventListener('input', () => { const v = parseFloat($('temp').value); const c = fromDisp(v); if (isFinite(c) && c > -30 && c < 200) setTemp(c); });
+$('unitF').onclick = () => { store.unit = 'F'; persist(); syncTemp(); renderModel(); };
+$('unitC').onclick = () => { store.unit = 'C'; persist(); syncTemp(); renderModel(); };
 $('btnStart').onclick = startLive;
 $('btnStop').onclick = () => endSession('manual');
 $('lblLow').onclick = () => addSession('low');
@@ -876,7 +896,7 @@ $('btnCopy').onclick = async () => {
 $('btnLoad').onclick = () => {
   try {
     const j = JSON.parse($('dataBox').value), add = (j.sessions || []).filter(isGood), have = new Set(store.sessions.map(s => s.id));
-    let n = 0; for (const s of add) if (!have.has(s.id)) { store.sessions.push({ id: s.id || Date.now().toString(36) + n, ts: s.ts || Date.now(), fStop: s.fStop, label: s.label, warm: !!s.warm, startF: s.startF || null, dur: s.dur || 0, src: s.src || 'live', trace: s.trace || [] }); n++; }
+    let n = 0; for (const s of add) if (!have.has(s.id)) { store.sessions.push({ id: s.id || Date.now().toString(36) + n, ts: s.ts || Date.now(), fStop: s.fStop, label: s.label, tempC: typeof s.tempC === 'number' ? s.tempC : (s.warm ? 60 : 20), startF: s.startF || null, dur: s.dur || 0, src: s.src || 'live', trace: s.trace || [] }); n++; }
     store.sessions.sort((a, b) => a.ts - b.ts); persist(); refit(); renderModel(); renderReadoutTarget(); redraw(); say('Loaded ' + n + ' new pours.');
   } catch (e) { say('That text is not saved data from this page. Paste the JSON that Copy data produced.', 'warn'); }
 };
@@ -894,7 +914,7 @@ new MutationObserver(redraw).observe(document.documentElement, { attributes: tru
 window.addEventListener('pagehide', closeMic);
 
 // start
-syncWarm(); refit(); setState('idle'); renderModel(); renderReadoutTarget();
+syncTemp(); refit(); setState('idle'); renderModel(); renderReadoutTarget();
 if (document.fonts && document.fonts.ready) document.fonts.ready.then(redraw);
 requestAnimationFrame(redraw);
 })();

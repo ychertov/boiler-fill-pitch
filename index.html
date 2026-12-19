@@ -283,7 +283,7 @@ const Core = (() => {
       this.primed = false; this.prevK = null; this.miss = 0;
     }
     reset() { this.primed = false; this.prevK = null; this.miss = 0; }
-    beginProfile() { this.prof = new Float64Array(this.nb); this.profN = 0; this.profiling = true; this.noise = null; }
+    beginProfile() { this.prof = new Float64Array(this.nb); this.profN = 0; this.profiling = true; this.noise = null; this.profFrames = []; }
     endProfile() {
       this.profiling = false;
       if (!this.prof || this.profN < 3) { this.noise = null; return; }
@@ -291,8 +291,16 @@ const Core = (() => {
       for (let k = 0; k < nb; k++) avg[k] = this.prof[k] / this.profN;
       for (let k = 0; k < nb; k++) { let m = 0; for (let j = Math.max(0, k - 2); j <= Math.min(nb - 1, k + 2); j++) if (avg[j] > m) m = avg[j]; out[k] = m; }
       this.noise = out;
-      let sum = 0; for (let k = this.k0; k <= this.k1; k++) sum += this.gammaLevel * avg[k];
-      this.profLevel = 10 * Math.log10(sum + 1e-18);
+      // Room level as the gate will see it: run the calibration frames themselves through the same subtraction.
+      const lv = [];
+      for (const pw of this.profFrames || []) {
+        let sum = 0;
+        for (let k = this.k0; k <= this.k1; k++) { const d2 = pw[k] - this.beta * out[k], f2 = this.gammaLevel * pw[k]; sum += d2 > f2 ? d2 : f2; }
+        lv.push(10 * Math.log10(sum + 1e-18));
+      }
+      this.profFrames = null;
+      if (lv.length) this.profLevel = median(lv);
+      else { let sum = 0; for (let k = this.k0; k <= this.k1; k++) sum += this.gammaLevel * avg[k]; this.profLevel = 10 * Math.log10(sum + 1e-18); }
     }
     process(x) {
       const n = this.n, nb = this.nb, re = this.re, im = this.im, w = this.win, a = this.alpha;
@@ -303,7 +311,7 @@ const Core = (() => {
         this.pow[k] = this.primed ? a * p + (1 - a) * this.pow[k] : p;
       }
       this.primed = true;
-      if (this.profiling && this.prof) { for (let k = 0; k < nb; k++) this.prof[k] += this.pow[k]; this.profN++; }
+      if (this.profiling && this.prof) { for (let k = 0; k < nb; k++) this.prof[k] += this.pow[k]; this.profN++; if (this.profFrames.length < 120) this.profFrames.push(Float64Array.from(this.pow)); }
       const noise = this.useNoise ? this.noise : null, db = this.db, sm = this.sm, pre = this.pre;
       for (let k = 0; k < nb; k++) {
         let e = this.pow[k];
@@ -382,7 +390,7 @@ const Core = (() => {
         if (t < this.holdUntil) { this.quietSince = null; return this.phase; }
         if (db - this.floor < this.startDb * 0.5) {
           if (this.quietSince == null) this.quietSince = t;
-          if (t - this.quietSince >= this.endWait) { this.phase = 'quiet'; this.pauseAt = this.quietSince; this.loudSince = null; }
+          if (t - this.quietSince >= this.endWait) { this.phase = 'quiet'; this.pauseAt = this.quietSince - 0.25; this.loudSince = null; }
         } else this.quietSince = null;
       } else if (this.phase === 'quiet') {
         if (db - this.floor >= this.startDb) {
@@ -867,7 +875,7 @@ async function startLive() {
 function endSession(why) {
   cancelAnimationFrame(raf);
   if (trace && gate && why !== 'file') {
-    if (gate.phase === 'pouring' && gate.quietSince != null) trace.truncate(gate.quietSince);
+    if (gate.phase === 'pouring' && gate.quietSince != null) trace.truncate(gate.quietSince - 0.25);
     else if (gate.phase === 'quiet' && gate.pauseAt != null) trace.truncate(gate.pauseAt);
   }
   const sp = trace && trace.stopPitch();

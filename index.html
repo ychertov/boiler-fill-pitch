@@ -140,6 +140,7 @@ h1{margin:0;font:600 15px/1.2 var(--display);letter-spacing:.08em;text-transform
   <canvas id="chart" aria-label="Stop pitch for each pour"></canvas>
   <p class="legend"><i class="dot low"></i>too low <i class="dot high"></i>too high <i class="dot ok"></i>about right <i class="bandkey"></i>target range</p>
   <ol id="sessList" class="sess"></ol>
+  <button id="btnClear" type="button" class="small danger">Clear all pours</button>
 </section>
 <style>
 .block{border-top:1px solid var(--line);padding-top:16px;display:flex;flex-direction:column;gap:12px}
@@ -210,7 +211,6 @@ h2{margin:0;font:600 15px/1.2 var(--display);letter-spacing:.08em;text-transform
     <button id="btnCopy" type="button" class="small">Copy data</button>
     <button id="btnLoad" type="button" class="small">Load pasted data</button>
   </div>
-  <button id="btnClear" type="button" class="small danger">Clear all sessions</button>
 </details>
 <style>
 details.block summary{cursor:pointer;font:600 15px/1.2 var(--display);letter-spacing:.08em;text-transform:uppercase;color:var(--muted);padding:4px 0}
@@ -994,8 +994,8 @@ $('btnLoad').onclick = () => {
 };
 $('btnClear').onclick = () => {
   const now = Date.now();
-  if (now - clearArm > 4000) { clearArm = now; $('btnClear').textContent = 'Tap again to clear everything'; setTimeout(() => { $('btnClear').textContent = 'Clear all sessions'; }, 4000); return; }
-  store.sessions.length = 0; persist(); refit(); renderModel(); renderReadoutTarget(); redraw(); $('btnClear').textContent = 'Clear all sessions'; clearArm = 0; say('All sessions cleared.');
+  if (now - clearArm > 4000) { clearArm = now; $('btnClear').textContent = 'Tap again to clear everything'; setTimeout(() => { $('btnClear').textContent = 'Clear all pours'; }, 4000); return; }
+  store.sessions.length = 0; persist(); refit(); renderModel(); renderReadoutTarget(); redraw(); $('btnClear').textContent = 'Clear all pours'; clearArm = 0; say('All pours cleared. The model starts fresh.');
 };
 
 // redraw on resize and theme changes

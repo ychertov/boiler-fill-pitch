@@ -291,6 +291,13 @@ const Core = (() => {
       for (let k = 0; k < nb; k++) avg[k] = this.prof[k] / this.profN;
       for (let k = 0; k < nb; k++) { let m = 0; for (let j = Math.max(0, k - 2); j <= Math.min(nb - 1, k + 2); j++) if (avg[j] > m) m = avg[j]; out[k] = m; }
       this.noise = out;
+      // Smooth room baseline (median over +-12 bins), so tonal hum is pushed down to the flat floor instead of keeping its shape.
+      const base = new Float64Array(nb), win = [];
+      for (let k = 0; k < nb; k++) {
+        win.length = 0; for (let j = Math.max(0, k - 12); j <= Math.min(nb - 1, k + 12); j++) win.push(avg[j]);
+        win.sort((a, b) => a - b); base[k] = win[win.length >> 1];
+      }
+      this.base = base; this.tonal = new Uint8Array(nb); for (let k = 0; k < nb; k++) this.tonal[k] = out[k] > 3 * base[k] ? 1 : 0;
       // Room level as the gate will see it: run the calibration frames themselves through the same subtraction.
       const lv = [];
       for (const pw of this.profFrames || []) {
@@ -331,6 +338,7 @@ const Core = (() => {
       let best = -1, bestScore = -Infinity, bestProm = 0, bestDev = 0;
       for (let k = k0; k <= k1; k++) {
         if (!(sm[k] >= sm[k - 1] && sm[k] > sm[k + 1])) continue;
+        if (noise && this.tonal[k] && this.pow[k] < 3 * noise[k]) continue;   // steady room tone with nothing added on top
         const hw = Math.max(12, Math.round(0.2 * k));
         const lo = Math.max(0, k - hw), hi = Math.min(nb - 1, k + hw);
         const sumAll = pre[hi + 1] - pre[lo], sumIn = pre[k + 4] - pre[k - 3];
@@ -405,7 +413,7 @@ const Core = (() => {
 
   // Collects the valid pitch readings of one pour, smooths them and finds where it ended.
   class PourTrace {
-    constructor(o = {}) { this.minRun = o.minRun || 8; this.pts = []; this.run = []; this.frames = []; this.lastT = 0; this.holdUntil = 0; }
+    constructor(o = {}) { this.minRun = o.minRun || 5; this.pts = []; this.run = []; this.frames = []; this.lastT = 0; this.holdUntil = 0; }
     push(t, f) {
       this.lastT = t; this.frames.push(t); if (this.frames.length > 600) this.frames.shift();
       if (f == null) { this.run = []; return; }
@@ -424,7 +432,7 @@ const Core = (() => {
     last() { return this.pts.length ? this.pts[this.pts.length - 1] : null; }
     // Forget readings after t, such as noise heard between the last water and the app noticing it stopped.
     truncate(t) { if (this.pts.length && this.pts[this.pts.length - 1].t > t) this.pts = this.pts.filter(p => p.t <= t); this.run = []; }
-    current(t) { const l = this.last(); return l && t - l.t <= 0.5 ? l.s : null; }
+    current(t) { const l = this.last(); return l && t - l.t <= 1.2 ? l.s : null; }   // holds the last pitch through short splash gaps
     // Slope of ln(pitch) per second over the last second.
     rate() {
       const n = this.pts.length; if (n < 6) return null;
@@ -445,7 +453,8 @@ const Core = (() => {
     }
     stopPitch() {
       const l = this.last(); if (!l) return null;
-      const w = this.pts.filter(p => p.t >= l.t - 0.6).map(p => p.s);
+      let w = this.pts.filter(p => p.t >= l.t - 0.6).map(p => p.s);
+      if (w.length < 4) w = this.pts.filter(p => p.t >= l.t - 1.5).map(p => p.s);   // short burst at the end: use a little more
       return { fStop: median(w), tEnd: l.t, n: w.length };
     }
     startPitch() {
@@ -463,10 +472,10 @@ const Core = (() => {
         const m = pts.length; let st = 0, sy = 0, stt = 0, sty = 0;
         for (const p of pts) { const y = Math.log(p.f); st += p.t; sy += y; stt += p.t * p.t; sty += p.t * y; }
         const den = m * stt - st * st, slope = den > 1e-9 ? (m * sty - st * sy) / den : 0, ic = (sy - slope * st) / m;
-        let ss = 0; for (const p of pts) { const r = Math.log(p.f) - (ic + slope * p.t); ss += r * r; }
-        jitter = Math.sqrt(ss / m);
+        const res = pts.map(p => Math.abs(Math.log(p.f) - (ic + slope * p.t))).sort((a, b) => a - b);
+        jitter = 1.4826 * res[Math.floor(res.length / 2)];   // robust: a few splash outliers do not count
       }
-      return { frac, jitter, n: pts.length, low: frac < 0.2 || jitter > 0.15 };
+      return { frac, jitter, n: pts.length, low: pts.length < 5 || jitter > 0.12 };
     }
     compact(maxN = 50) {
       const n = this.pts.length, out = [];
@@ -824,7 +833,7 @@ function tick() {
     $('pitchNow').textContent = l ? hz(l.s) : '—'; $('toGo').textContent = '—'; barUpdate(l ? l.s : null); drawTrace(); drawSpec(); return;
   }
   trace.push(now, r.f);
-  const qNow = trace.pts.length >= 8 ? trace.quality(now, 1.0) : null, weak = !!(qNow && qNow.frac < 0.35);
+  const qNow = trace.pts.length >= 8 ? trace.quality(now, 2.0) : null, weak = !!(qNow && qNow.n < 4);
 
   const cur = trace.current(now), rate = trace.rate(), tgt = model ? model.mean : null;
   $('pitchNow').textContent = cur ? hz(cur) : '—';
@@ -883,7 +892,7 @@ function endSession(why) {
     closeMic(); setState('idle'); setLevel('idle', 'Ready', 'Tap Start, then pour.');
     say('No steady pitch was found. Move the phone closer to the fill port, or lower the detection threshold in Settings.', 'warn'); drawTrace(); return;
   }
-  const q = trace.quality(sp.tEnd, 1.5);
+  const q = trace.quality(sp.tEnd, 3.0);
   review = { low: q.low, qFrac: q.frac, qJit: q.jitter,  fStop: sp.fStop, tEnd: sp.tEnd, startF: trace.startPitch(), dur: sp.tEnd - trace.pts[0].t, src: why === 'file' ? 'file' : 'live' };
   setState('review'); renderReview(why);
   try { if (store.settings.vibrate && navigator.vibrate) navigator.vibrate(60); } catch (e) { /* ignore */ }
@@ -896,7 +905,7 @@ function renderReview(why) {
     const pct = (f / model.mean - 1) * 100;
     sub = `${Math.abs(pct).toFixed(1)}% ${pct >= 0 ? 'above' : 'below'} the ${hz(model.mean)} Hz target. ` + sub;
   }
-  if (review.low) sub += ` The pitch was very patchy (${Math.round(100 * review.qFrac)}% steady, ${(100 * review.qJit).toFixed(0)}% scatter), so this pour will be saved but not used to train the model.`;
+  if (review.low) sub += ` The pitch was very patchy (${(100 * review.qJit).toFixed(0)}% scatter), so this pour will be saved but not used to train the model.`;
   setLevel('review', 'Stopped at ' + hz(f) + ' Hz', sub);
   $('pitchNow').textContent = hz(f); $('toGo').textContent = '—'; barUpdate(f);
 }

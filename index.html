@@ -466,7 +466,7 @@ const Core = (() => {
         let ss = 0; for (const p of pts) { const r = Math.log(p.f) - (ic + slope * p.t); ss += r * r; }
         jitter = Math.sqrt(ss / m);
       }
-      return { frac, jitter, n: pts.length, low: frac < 0.5 || jitter > 0.04 };
+      return { frac, jitter, n: pts.length, low: frac < 0.2 || jitter > 0.15 };
     }
     compact(maxN = 50) {
       const n = this.pts.length, out = [];
@@ -559,9 +559,9 @@ const isGood = s => s && typeof s.fStop === 'number' && s.fStop > 20 && s.fStop 
 function load() {
   try {
     const j = JSON.parse(localStorage.getItem(KEY));
-    if (j && Array.isArray(j.sessions)) return { sessions: j.sessions.filter(isGood), settings: Object.assign({}, DEF, j.settings), tempC: typeof j.tempC === 'number' ? j.tempC : (j.warm ? 60 : 20), unit: j.unit === 'C' ? 'C' : 'F' };
+    if (j && Array.isArray(j.sessions)) return { v: 2, sessions: j.sessions.filter(isGood).map(x => (j.v === 2 ? x : Object.assign({}, x, { lowConf: false }))), settings: Object.assign({}, DEF, j.settings), tempC: typeof j.tempC === 'number' ? j.tempC : (j.warm ? 60 : 20), unit: j.unit === 'C' ? 'C' : 'F' };
   } catch (e) { /* storage missing or empty */ }
-  return { sessions: [], settings: Object.assign({}, DEF), tempC: 20, unit: 'F' };
+  return { v: 2, sessions: [], settings: Object.assign({}, DEF), tempC: 20, unit: 'F' };
 }
 function persist() { try { localStorage.setItem(KEY, JSON.stringify(store)); } catch (e) { /* storage blocked */ } }
 const store = load();
@@ -884,7 +884,7 @@ function endSession(why) {
     say('No steady pitch was found. Move the phone closer to the fill port, or lower the detection threshold in Settings.', 'warn'); drawTrace(); return;
   }
   const q = trace.quality(sp.tEnd, 1.5);
-  review = { low: q.low, fStop: sp.fStop, tEnd: sp.tEnd, startF: trace.startPitch(), dur: sp.tEnd - trace.pts[0].t, src: why === 'file' ? 'file' : 'live' };
+  review = { low: q.low, qFrac: q.frac, qJit: q.jitter,  fStop: sp.fStop, tEnd: sp.tEnd, startF: trace.startPitch(), dur: sp.tEnd - trace.pts[0].t, src: why === 'file' ? 'file' : 'live' };
   setState('review'); renderReview(why);
   try { if (store.settings.vibrate && navigator.vibrate) navigator.vibrate(60); } catch (e) { /* ignore */ }
   drawTrace();
@@ -896,7 +896,7 @@ function renderReview(why) {
     const pct = (f / model.mean - 1) * 100;
     sub = `${Math.abs(pct).toFixed(1)}% ${pct >= 0 ? 'above' : 'below'} the ${hz(model.mean)} Hz target. ` + sub;
   }
-  if (review.low) sub += ' The pitch was patchy or noisy here, so this pour will be saved but not used to train the model.';
+  if (review.low) sub += ` The pitch was very patchy (${Math.round(100 * review.qFrac)}% steady, ${(100 * review.qJit).toFixed(0)}% scatter), so this pour will be saved but not used to train the model.`;
   setLevel('review', 'Stopped at ' + hz(f) + ' Hz', sub);
   $('pitchNow').textContent = hz(f); $('toGo').textContent = '—'; barUpdate(f);
 }

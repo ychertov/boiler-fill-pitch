@@ -101,7 +101,7 @@ h1{margin:0;font:600 15px/1.2 var(--display);letter-spacing:.08em;text-transform
   </div>
   <p id="notice" class="notice" role="status"></p>
   <label class="file">
-    <span>Or analyze a recording of a pour (voice memo or video)</span>
+    <span>Or analyze a recording of a pour (voice memo or video, recorded with sound)</span>
     <input id="fileIn" type="file" accept="audio/*,video/*">
   </label>
 </section>
@@ -927,15 +927,44 @@ function removeSession(id) {
 function renderReadoutTarget() { $('targetNow').textContent = model ? hz(model.mean) : '—'; if (state === 'idle') barUpdate(null); }
 
 // ---------- recordings ----------
+// Plays a video or audio file at normal speed without sound and collects its audio samples.
+function captureByPlaying(file) {
+  return new Promise((resolve, reject) => {
+    const AC = window.AudioContext || window.webkitAudioContext, c = new AC(), url = URL.createObjectURL(file);
+    const el = document.createElement('video'); el.src = url; el.playsInline = true; el.preservesPitch = true;
+    const chunks = []; let total = 0, done = false, sp = null;
+    const finish = (err) => {
+      if (done) return; done = true;
+      try { sp && sp.disconnect(); c.close(); } catch (e) { /* ignore */ } URL.revokeObjectURL(url);
+      if (err || total < c.sampleRate * 0.5) { reject(err || new Error('no sound')); return; }
+      const mono = new Float32Array(total); let o = 0; for (const a of chunks) { mono.set(a, o); o += a.length; }
+      resolve({ mono, sr: c.sampleRate });
+    };
+    el.onerror = () => finish(new Error('cannot play'));
+    el.onended = () => finish();
+    el.onloadedmetadata = async () => {
+      try {
+        const src = c.createMediaElementSource(el); sp = c.createScriptProcessor(4096, 2, 1);
+        sp.onaudioprocess = e => { const a = e.inputBuffer.getChannelData(0), b = e.inputBuffer.numberOfChannels > 1 ? e.inputBuffer.getChannelData(1) : a, m = new Float32Array(a.length); for (let i = 0; i < a.length; i++) m[i] = 0.5 * (a[i] + b[i]); chunks.push(m); total += m.length; say('Listening to the video… ' + Math.round(100 * el.currentTime / (el.duration || 1)) + '%'); };
+        src.connect(sp); const mute = c.createGain(); mute.gain.value = 0; sp.connect(mute); mute.connect(c.destination);
+        await c.resume(); await el.play();
+      } catch (e) { finish(e); }
+    };
+  });
+}
 async function analyzeFile(file) {
   say('Reading the recording…');
-  let audio;
+  let audio, sr, mono, len;
   try {
     const AC = window.AudioContext || window.webkitAudioContext, c = new AC();
     audio = await c.decodeAudioData(await file.arrayBuffer()); c.close().catch(() => {});
-  } catch (e) { say('That file could not be decoded as audio. Try a voice memo (m4a, mp3, wav) or a short video.', 'warn'); return; }
-  const sr = audio.sampleRate, len = audio.length, mono = new Float32Array(len);
-  for (let ch = 0; ch < audio.numberOfChannels; ch++) { const d = audio.getChannelData(ch); for (let i = 0; i < len; i++) mono[i] += d[i] / audio.numberOfChannels; }
+    sr = audio.sampleRate; len = audio.length; mono = new Float32Array(len);
+    for (let ch = 0; ch < audio.numberOfChannels; ch++) { const d = audio.getChannelData(ch); for (let i = 0; i < len; i++) mono[i] += d[i] / audio.numberOfChannels; }
+  } catch (e) {
+    // Some video files cannot be decoded in one go. Play the video silently and listen to its sound as it plays.
+    try { ({ mono, sr } = await captureByPlaying(file)); len = mono.length; }
+    catch (e2) { say('This browser cannot read the sound in that file. Try a voice memo (m4a, mp3, wav) or a video recorded on this phone.', 'warn'); return; }
+  }
   { const b = bandNow(); tracker = new PitchTracker(sr, { fmin: b.lo, fmax: b.hi, minProm: store.settings.sens, useNoise: false }); }
   trace = new PourTrace(); lastSpec = null; curPeak = null;
   const N = tracker.n, hop = Math.round(sr * 0.03); let n = 0;

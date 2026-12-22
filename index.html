@@ -37,6 +37,11 @@ h1{margin:0;font:600 15px/1.2 var(--display);letter-spacing:.08em;text-transform
 .pill[data-on="1"]{color:var(--ok);border-color:var(--ok)}
 </style>
 
+<div id="cue" data-level="far" hidden>
+  <div id="cueWord" class="cw"></div>
+  <div id="cueSub" class="cs"></div>
+  <button id="cueDone" type="button">Done pouring</button>
+</div>
 <section id="panel" class="panel" data-level="idle" aria-label="Live readout">
   <div class="state">
     <div id="stateWord" class="word" aria-live="polite">Ready</div>
@@ -73,6 +78,14 @@ h1{margin:0;font:600 15px/1.2 var(--display);letter-spacing:.08em;text-transform
 .panel[data-level="near"] .word{color:var(--high)}
 .panel[data-level="stop"]{background:var(--stop);border-color:var(--stop);color:var(--on)}
 .panel[data-level="stop"] .sub,.panel[data-level="stop"] .figs dt,.panel[data-level="stop"] .figs small,.panel[data-level="stop"] .sig{color:var(--on)}
+#cue{position:fixed;inset:0;z-index:50;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:24px 20px calc(24px + env(safe-area-inset-bottom));text-align:center;background:#0f6b38;color:#fff}
+#cue[hidden]{display:none}
+#cue[data-level="near"]{background:#ffb300;color:#1a1200}
+#cue[data-level="stop"]{background:#d0021b;color:#fff;animation:cuepulse .8s steps(1) infinite}
+@keyframes cuepulse{50%{background:#7d0010}}
+#cue .cw{font:700 clamp(72px,27vw,190px)/.95 var(--display)}
+#cue .cs{font-size:22px}
+#cue button{margin-top:28px;width:100%;max-width:420px;min-height:72px;border:3px solid currentColor;border-radius:16px;background:transparent;color:inherit;font:600 22px/1 var(--display)}
 .panel[data-level="review"] .word{font-size:clamp(30px,9vw,40px)}
 </style>
 
@@ -86,7 +99,7 @@ h1{margin:0;font:600 15px/1.2 var(--display);letter-spacing:.08em;text-transform
     </div>
   </div>
   <button id="btnStart" type="button" class="big primary">Start listening</button>
-  <button id="btnStop" type="button" class="big primary" hidden>Stop</button>
+  <button id="btnStop" type="button" class="big primary" hidden>Done pouring</button>
   <div id="review" hidden>
     <p class="ask">How was the fill?</p>
     <div class="trio">
@@ -166,7 +179,7 @@ h2{margin:0;font:600 15px/1.2 var(--display);letter-spacing:.08em;text-transform
 <section class="block" aria-labelledby="hHow">
   <h2 id="hHow">How it works</h2>
   <p class="note">Water pouring into a closed boiler makes the air above it ring, like blowing across a bottle. The shorter that air space gets, the higher the pitch. So pitch follows the water level whatever the starting level or pour speed, and time never enters the model.</p>
-  <p class="note">After each pour you mark it too low, about right or too high. The app finds the pitch where your verdicts flip and tells you to stop there, slightly early to cover your reaction time. Sound travels faster in warm air, so enter the boiler's start temperature and the app corrects every pitch to 20 °C. The app never stops a session by itself: it records until you tap Stop.</p>
+  <p class="note">After each pour you mark it too low, about right or too high. The app finds the pitch where your verdicts flip and tells you to stop there, slightly early to cover your reaction time. Sound travels faster in warm air, so enter the boiler's start temperature and the app corrects every pitch to 20 °C. The app never stops a session by itself: it records until you tap Done pouring.</p>
   <p class="note">Maker's page lists the Argos boiler at 0.6 L. It gives no fill-port size, so the search range comes from a recorded Argos pour, where the note climbed from about 1,900 to 4,100 Hz.</p>
 </section>
 <style>
@@ -489,6 +502,7 @@ const store = load();
 // ---------- state ----------
 let state = 'idle';           // idle | listening | review
 let ctx = null, stream = null, analyser = null, buf = null, wake = null;
+let stopped = false;   // STOP was reached in this pour
 let tracker = null, trace = null, raf = 0, t0 = 0, lastProc = 0, nextBeep = 0;
 let review = null, model = null, lastDeleted = null, clearArm = 0, lastSpec = null, curPeak = null;
 
@@ -604,8 +618,17 @@ function drawChart() {
 function redraw() { drawTrace(); drawChart(); drawSpec(); }
 
 // ---------- readouts ----------
+// Full-screen colour while pouring towards a target: green, amber, red.
+const CUE = { far: 'POUR', near: 'SLOW', stop: 'STOP' };
+function showCue(level) {
+  const on = state === 'listening' && !!CUE[level], c = $('cue');
+  c.hidden = !on; if (!on) return;
+  c.dataset.level = level;
+  if ($('cueWord').textContent !== CUE[level]) $('cueWord').textContent = CUE[level];
+}
 function setLevel(level, word, sub) {
   $('panel').dataset.level = level;
+  showCue(level);
   if ($('stateWord').textContent !== word) $('stateWord').textContent = word;
   $('stateSub').textContent = sub;
 }
@@ -707,9 +730,11 @@ function tick() {
   const cur = trace.current(now), rate = trace.rate(), tgt = model ? model.mean : null;
   $('pitchNow').textContent = cur ? hz(cur) : '—';
   const c = cueFor(cur, rate, tgt, store.settings.lag);
+  $('cueSub').textContent = cur ? hz(cur) + ' of ' + (tgt ? hz(tgt) : '—') + ' Hz' : '';
+  if (!cur && stopped) { setLevel('stop', 'STOP', 'Stop pouring now.'); $('toGo').textContent = '0 s'; drawTrace(); drawSpec(); return; }   // the note vanishes when the boiler is full: stay red
   if (!cur && lastP) {
     $('pitchNow').textContent = hz(lastP.s); barUpdate(lastP.s);
-    setLevel('listening', 'No note', 'Last heard ' + hz(lastP.s) + ' Hz. Keep pouring, or tap Stop to record it.');
+    setLevel('listening', 'No note', 'Last heard ' + hz(lastP.s) + ' Hz. Keep pouring, or tap Done pouring to record it.');
     $('toGo').textContent = '—'; drawTrace(); drawSpec(); return;
   }
   if (!cur) {
@@ -729,7 +754,7 @@ function tick() {
     $('toGo').textContent = rate && rate > 0.02 ? '~' + (c.d / rate).toFixed(1) + ' s' : '—';
     if (now >= nextBeep) { beep(0.07, 0.5); nextBeep = now + c.interval; }
   } else {
-    setLevel('stop', 'STOP', 'Stop pouring now.');
+    stopped = true; setLevel('stop', 'STOP', 'Stop pouring now.');
     $('toGo').textContent = '0 s';
     if (now >= nextBeep) { beep(0.22, 0.9); try { if (store.settings.vibrate && navigator.vibrate) navigator.vibrate([180, 60, 180]); } catch (e) { /* ignore */ } nextBeep = now + 0.38; }
   }
@@ -739,7 +764,7 @@ function tick() {
 
 // ---------- session flow ----------
 function setState(s) {
-  state = s;
+  state = s; if (s !== 'listening') { $('cue').hidden = true; stopped = false; }
   $('btnStart').hidden = s !== 'idle';
   $('btnStop').hidden = s !== 'listening';
   $('review').hidden = s !== 'review';
@@ -769,7 +794,7 @@ function endSession(why) {
 }
 function renderReview(why) {
   const f = review.fStop;
-  let sub = review.src === 'file' ? 'Taken from the end of the recording.' : 'Recorded when you tapped Stop.';
+  let sub = review.src === 'file' ? 'Taken from the end of the recording.' : 'Recorded when you tapped Done pouring.';
   if (model) {
     const pct = (f / model.mean - 1) * 100;
     sub = `${Math.abs(pct).toFixed(1)}% ${pct >= 0 ? 'above' : 'below'} the ${hz(model.mean)} Hz target. ` + sub;
@@ -862,7 +887,7 @@ $('temp').addEventListener('input', () => { const v = parseFloat($('temp').value
 $('unitF').onclick = () => { store.unit = 'F'; persist(); syncTemp(); renderModel(); };
 $('unitC').onclick = () => { store.unit = 'C'; persist(); syncTemp(); renderModel(); };
 $('btnStart').onclick = startLive;
-$('btnStop').onclick = () => endSession('manual');
+$('btnStop').onclick = $('cueDone').onclick = () => endSession('manual');
 $('lblLow').onclick = () => addSession('low');
 $('lblGood').onclick = () => addSession('good');
 $('lblHigh').onclick = () => addSession('high');

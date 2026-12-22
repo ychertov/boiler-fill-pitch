@@ -167,7 +167,7 @@ h2{margin:0;font:600 15px/1.2 var(--display);letter-spacing:.08em;text-transform
   <h2 id="hHow">How it works</h2>
   <p class="note">Water pouring into a closed boiler makes the air above it ring, like blowing across a bottle. The shorter that air space gets, the higher the pitch. So pitch follows the water level whatever the starting level or pour speed, and time never enters the model.</p>
   <p class="note">After each pour you mark it too low, about right or too high. The app finds the pitch where your verdicts flip and tells you to stop there, slightly early to cover your reaction time. Sound travels faster in warm air, so enter the boiler's start temperature and the app corrects every pitch to 20 °C. The app never stops a session by itself: it records until you tap Stop.</p>
-  <p class="note">Maker's page lists the Argos boiler at 0.6 L. It gives no fill-port size, so the app cannot predict the pitch and searches a wide band instead.</p>
+  <p class="note">Maker's page lists the Argos boiler at 0.6 L. It gives no fill-port size, so the search range comes from a recorded Argos pour, where the note climbed from about 1,900 to 4,100 Hz.</p>
 </section>
 <style>
 .block p+p{margin-top:0}
@@ -177,30 +177,23 @@ h2{margin:0;font:600 15px/1.2 var(--display);letter-spacing:.08em;text-transform
   <summary>Settings</summary>
   <div class="form">
     <label for="fmin">Lowest pitch to search (Hz)</label>
-    <input id="fmin" type="number" min="60" max="1500" step="10" inputmode="numeric">
+    <input id="fmin" type="number" min="600" max="2500" step="50" inputmode="numeric">
     <label for="fmax">Highest pitch to search (Hz)</label>
-    <input id="fmax" type="number" min="300" max="3400" step="50" inputmode="numeric">
-    <label for="sens">Detection threshold <output id="sensOut"></output> dB</label>
-    <input id="sens" type="range" min="6" max="20" step="1">
+    <input id="fmax" type="number" min="3000" max="8000" step="100" inputmode="numeric">
+    <label for="sens">Detection strictness <output id="sensOut"></output></label>
+    <input id="sens" type="range" min="20" max="120" step="5">
     <label for="lag">Reaction time <output id="lagOut"></output> s</label>
     <input id="lag" type="range" min="0" max="0.8" step="0.05">
-    <label for="wait">Count the pour as paused after <output id="waitOut"></output> s</label>
-    <input id="wait" type="range" min="0.5" max="4" step="0.1">
-    <label for="pourDb">Pour sound threshold <output id="pourDbOut"></output> dB above the room</label>
-    <input id="pourDb" type="range" min="4" max="20" step="1">
     <label class="chk" for="sound"><input id="sound" type="checkbox"> Beep as the target gets close</label>
     <label class="chk" for="vibrate"><input id="vibrate" type="checkbox"> Vibrate at stop (Android)</label>
-    <label class="chk" for="noiseCancel"><input id="noiseCancel" type="checkbox"> Cancel steady room noise (learned at Start)</label>
-    <label class="chk" for="learnBand"><input id="learnBand" type="checkbox"> Narrow the search band to where your past pours sounded</label>
   </div>
-  <p id="bandNote" class="note"></p>
-  <p class="note">Lower the threshold if the signal stays at "none" while pouring. Raise it if the pitch jumps around when nothing is pouring. Beeps are 3.8 kHz, above the search band, so they do not disturb the reading.</p>
+  <p class="note">The app follows the one note that climbs as the boiler fills and ignores steady tones and room noise. If it never finds the note, lower the strictness. If it locks on when nothing is pouring, raise it. Beeps are at 8.5 kHz, far above the search range.</p>
 </details>
 
 <details class="block" id="dSpec">
   <summary>Live spectrum</summary>
   <canvas id="spec" aria-label="Live spectrum"></canvas>
-  <p class="note">The marker sits on the strongest narrow peak. Use this to see where your boiler rings and to set the search band.</p>
+  <p class="note">The marker shows the note being followed, not just the loudest peak.</p>
 </details>
 
 <details class="block" id="dData">
@@ -264,151 +257,67 @@ const Core = (() => {
     };
   }
 
-  // Finds the pour resonance: the narrow spectral peak that best continues the previous one.
-  // Steady room noise is learned during the first second and subtracted from every frame.
-  class PitchTracker {
-    constructor(sampleRate, o = {}) {
-      this.sr = sampleRate; this.n = o.n || 8192;
-      this.fft = makeFFT(this.n);
-      this.win = new Float64Array(this.n);
-      for (let i = 0; i < this.n; i++) this.win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (this.n - 1));
-      this.re = new Float64Array(this.n); this.im = new Float64Array(this.n);
-      this.nb = this.n >> 1; this.binHz = sampleRate / this.n;
-      this.pow = new Float64Array(this.nb); this.db = new Float64Array(this.nb);
-      this.sm = new Float64Array(this.nb); this.pre = new Float64Array(this.nb + 1);
-      this.alpha = o.alpha == null ? 0.25 : o.alpha;
-      this.fmin = o.fmin || 100; this.fmax = o.fmax || 3000; this.minProm = o.minProm == null ? 11 : o.minProm;
-      this.useNoise = o.useNoise !== false; this.beta = 1.3; this.gamma = 0.25;
-      this.noise = null; this.prof = null; this.profN = 0; this.profiling = false; this.eff = new Float64Array(this.nb); this.profLevel = null; this.gammaLevel = 0.03;
-      this.primed = false; this.prevK = null; this.miss = 0;
-    }
-    reset() { this.primed = false; this.prevK = null; this.miss = 0; }
-    beginProfile() { this.prof = new Float64Array(this.nb); this.profN = 0; this.profiling = true; this.noise = null; this.profFrames = []; }
-    endProfile() {
-      this.profiling = false;
-      if (!this.prof || this.profN < 3) { this.noise = null; return; }
-      const nb = this.nb, avg = new Float64Array(nb), out = new Float64Array(nb);
-      for (let k = 0; k < nb; k++) avg[k] = this.prof[k] / this.profN;
-      for (let k = 0; k < nb; k++) { let m = 0; for (let j = Math.max(0, k - 2); j <= Math.min(nb - 1, k + 2); j++) if (avg[j] > m) m = avg[j]; out[k] = m; }
-      this.noise = out;
-      // Smooth room baseline (median over +-12 bins), so tonal hum is pushed down to the flat floor instead of keeping its shape.
-      const base = new Float64Array(nb), win = [];
-      for (let k = 0; k < nb; k++) {
-        win.length = 0; for (let j = Math.max(0, k - 12); j <= Math.min(nb - 1, k + 12); j++) win.push(avg[j]);
-        win.sort((a, b) => a - b); base[k] = win[win.length >> 1];
-      }
-      this.base = base; this.tonal = new Uint8Array(nb); for (let k = 0; k < nb; k++) this.tonal[k] = out[k] > 3 * base[k] ? 1 : 0;
-      // Room level as the gate will see it: run the calibration frames themselves through the same subtraction.
-      const lv = [];
-      for (const pw of this.profFrames || []) {
-        let sum = 0;
-        for (let k = this.k0; k <= this.k1; k++) { const d2 = pw[k] - this.beta * out[k], f2 = this.gammaLevel * pw[k]; sum += d2 > f2 ? d2 : f2; }
-        lv.push(10 * Math.log10(sum + 1e-18));
-      }
-      this.profFrames = null;
-      if (lv.length) this.profLevel = median(lv);
-      else { let sum = 0; for (let k = this.k0; k <= this.k1; k++) sum += this.gammaLevel * avg[k]; this.profLevel = 10 * Math.log10(sum + 1e-18); }
+  // Finds the note of the filling boiler. In a real Argos pour (22 Dec recording) that note glides up from about 1.9 to 4 kHz
+  // while metal parts ring at fixed pitches. So: whiten the spectrum, subtract whatever stays put, and add up energy along
+  // rising paths (leaky Viterbi over ln pitch x climb rate). One call of process() per frame of about 40 ms.
+  class GlideTracker {
+    constructor(sr, o = {}) {
+      this.sr = sr; this.n = 8192; this.win = Math.round(Math.min(8192, 0.0853 * sr)); this.binHz = sr / this.n;
+      this.fmin = o.fmin || 1200; this.fmax = Math.min(o.fmax || 4800, sr * 0.45);
+      this.minScore = o.minScore == null ? 45 : o.minScore;
+      this.off = 4.5; this.leak = 0.985; this.minEv = o.minEv == null ? 5.5 : o.minEv; this.tau = 2.5; this.dt = 0.04; this.step = 0.002; this.nr = o.nr || 4;
+      this.fft = makeFFT(this.n); this.re = new Float64Array(this.n); this.im = new Float64Array(this.n);
+      this.w = Float64Array.from({ length: this.win }, (_, i) => 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (this.win - 1)));
+      this.nb = this.n / 2; this.db = new Float64Array(this.nb); this.pre = new Float64Array(this.nb + 1);
+      this.sm = new Float64Array(this.nb); this.avg = new Float64Array(this.nb); this.ob = new Float64Array(this.nb);
+      this.m = Math.floor(Math.log(this.fmax / this.fmin) / this.step) + 1;
+      const mk = () => Array.from({ length: this.nr }, () => new Float64Array(this.m));
+      this.S = mk(); this.T = mk(); this.B = mk(); this.C = mk(); this.A = mk(); this.D = mk();   // score, path start, recent evidence (each with its next-frame copy)
+      for (const b of this.B) for (let i = 0; i < this.m; i++) b[i] = i;
+      this.e = new Float64Array(this.m); this.t = 0; this.lastF = null; this.lastT = 0; this.locked = false; this.lockT = 0;
     }
     process(x) {
-      const n = this.n, nb = this.nb, re = this.re, im = this.im, w = this.win, a = this.alpha;
-      for (let i = 0; i < n; i++) { re[i] = x[i] * w[i]; im[i] = 0; }
-      this.fft(re, im);
-      for (let k = 0; k < nb; k++) {
-        const p = re[k] * re[k] + im[k] * im[k];
-        this.pow[k] = this.primed ? a * p + (1 - a) * this.pow[k] : p;
+      const { n, nb, win, w, re, im, db, pre, sm, avg, ob, m, nr } = this, off = x.length - win;
+      re.fill(0); im.fill(0); for (let i = 0; i < win; i++) re[i] = x[off + i] * w[i];
+      this.fft(re, im); this.t += this.dt;
+      for (let k = 0; k < nb; k++) { db[k] = 10 * Math.log10(re[k] * re[k] + im[k] * im[k] + 1e-12); pre[k + 1] = pre[k] + db[k]; }
+      const a = Math.min(1, Math.max(this.dt / this.tau, this.dt / this.t));
+      for (let k = 2; k < nb - 2; k++) {
+        const lo = Math.max(0, k - 40), hi = Math.min(nb - 1, k + 40);
+        sm[k] = Math.max(-6, Math.min(14, (db[k - 1] + db[k] + db[k + 1]) / 3 - (pre[hi + 1] - pre[lo]) / (hi - lo + 1)));
+        ob[k] = sm[k] - Math.max(0, avg[k]) * 1.2; avg[k] += (sm[k] - avg[k]) * a;
       }
-      this.primed = true;
-      if (this.profiling && this.prof) { for (let k = 0; k < nb; k++) this.prof[k] += this.pow[k]; this.profN++; if (this.profFrames.length < 120) this.profFrames.push(Float64Array.from(this.pow)); }
-      const noise = this.useNoise ? this.noise : null, db = this.db, sm = this.sm, pre = this.pre;
-      for (let k = 0; k < nb; k++) {
-        let e = this.pow[k];
-        if (noise) { const d = e - this.beta * noise[k], floor = this.gamma * e; e = d > floor ? d : floor; }
-        if (noise) { const d2 = this.pow[k] - this.beta * noise[k], f2 = this.gammaLevel * this.pow[k]; this.eff[k] = d2 > f2 ? d2 : f2; } else this.eff[k] = this.pow[k];
-        db[k] = 10 * Math.log10(e + 1e-18);
+      for (let i = 0; i < m; i++) { const p = this.fmin * Math.exp(i * this.step) / this.binHz, k = Math.floor(p), u = p - k; this.e[i] = Math.max(-4, ob[k] * (1 - u) + ob[k + 1] * u) - this.off; }
+      const { S, T, B, C, A, D, e, leak, step } = this;
+      let best = 0, bi = -1, br = 0;
+      for (let r = 0; r < nr; r++) for (let i = 0; i < m; i++) {
+        const j = i - r; let v = 0, b = i, h = 0;
+        if (j >= 0) for (let q = Math.max(0, r - 1); q <= Math.min(nr - 1, r + 1); q++) { const z = S[q][j] - (q === r ? 0 : 0.5); if (z > v) { v = z; b = B[q][j]; h = A[q][j]; } }
+        const s = Math.max(0, leak * v + e[i]); T[r][i] = s; C[r][i] = s > 0 ? b : i; D[r][i] = h + 0.12 * (e[i] + this.off - h);
+        // a path that has not climbed is a ringing part, not water
+        if (s > best && (this.locked ? this.allowed(i) : (i - C[r][i]) * step >= 0.03)) { best = s; bi = i; br = r; }
       }
-      sm[0] = db[0]; sm[nb - 1] = db[nb - 1];
-      for (let k = 1; k < nb - 1; k++) sm[k] = (db[k - 1] + db[k] + db[k + 1]) / 3;
-      pre[0] = 0;
-      for (let k = 0; k < nb; k++) pre[k + 1] = pre[k] + sm[k];
-
-      const k0 = Math.max(16, Math.floor(this.fmin / this.binHz));
-      const k1 = Math.min(nb - 5, Math.ceil(this.fmax / this.binHz));
-      this.k0 = k0; this.k1 = k1;
-      const tracking = this.prevK != null;
-      let best = -1, bestScore = -Infinity, bestProm = 0, bestDev = 0;
-      for (let k = k0; k <= k1; k++) {
-        if (!(sm[k] >= sm[k - 1] && sm[k] > sm[k + 1])) continue;
-        if (noise && this.tonal[k] && this.pow[k] < 3 * noise[k]) continue;   // steady room tone with nothing added on top
-        const hw = Math.max(12, Math.round(0.2 * k));
-        const lo = Math.max(0, k - hw), hi = Math.min(nb - 1, k + hw);
-        const sumAll = pre[hi + 1] - pre[lo], sumIn = pre[k + 4] - pre[k - 3];
-        const prom = sm[k] - (sumAll - sumIn) / ((hi - lo + 1) - 7);
-        const dev = tracking ? Math.abs(Math.log(k / this.prevK)) : 0;
-        const score = prom - Math.min(12, 60 * dev);
-        if (score > bestScore) { bestScore = score; best = k; bestProm = prom; bestDev = dev; }
-      }
-      if (best < 0) { this.miss++; if (this.miss > 30) this.prevK = null; return { f: null, prom: 0, k: -1 }; }
-      const k = best, A = sm[k - 1], B = sm[k], C = sm[k + 1], den = A - 2 * B + C;
-      const d = den < 0 ? Math.max(-0.5, Math.min(0.5, 0.5 * (A - C) / den)) : 0;
-      const f = (k + d) * this.binHz;
-      const need = this.minProm + (tracking && bestDev > 0.25 ? 6 : 0);
-      if (bestProm >= need) { this.prevK = k; this.miss = 0; return { f, prom: bestProm, k }; }
-      this.miss++; if (this.miss > 30) this.prevK = null;
-      return { f: null, prom: bestProm, k };
+      // The boiler's overtones glide too. The true note is the lowest strong glide, so take that one, also later on.
+      let li = -1, lr = 0, lb = 0;
+      const top = bi < 0 ? 0 : bi - Math.round(0.2 / step), bar = Math.max(this.minScore, 0.35 * best);
+      for (let r = 0; r < nr; r++) for (let i = 0; i < top; i++) if (T[r][i] >= bar && D[r][i] >= this.minEv && (i - C[r][i]) * step >= 0.03 && T[r][i] > lb) { lb = T[r][i]; li = i; lr = r; }
+      let switched = false;
+      if (li >= 0 && (!this.locked || this.t - this.lockT < 2.5)) { switched = this.locked; bi = li; br = lr; best = lb; }
+      this.S = T; this.T = S; this.B = C; this.C = B; this.A = D; this.D = A;
+      if (bi < 0) return { f: null, prom: 0 };
+      const f = this.fmin * Math.exp(bi * step), ev = D[br][bi], climb = (bi - C[br][bi]) * step;
+      const ok = ev >= this.minEv && best >= this.minScore * (this.locked ? 0.45 : 1);
+      if (!ok) return { f: null, prom: best, cand: f, climb, ev };
+      if (!this.locked) this.lockT = this.t;
+      this.locked = true; this.lastF = f; this.lastT = this.t;
+      return { f, prom: best, climb, ev, switched };
     }
-    // Sound above the room profile inside the search band, in dB. Steady room noise barely counts.
-    levelNet() {
-      let s = 0;
-      for (let k = this.k0; k <= this.k1; k++) s += this.eff[k];
-      return 10 * Math.log10(s + 1e-18);
+    // After a lock, water can only sit where it was or higher, and it cannot climb faster than about 0.25 per second.
+    allowed(i) {
+      if (!this.locked) return true;
+      const d = Math.log(this.fmin / this.lastF) + i * this.step, g = this.t - this.lastT;
+      return d > -0.03 && d < 0.04 + 0.25 * Math.min(g, 2);
     }
-    // Sound level inside the search band, in dB (arbitrary reference). Ignores the 3.8 kHz cue beeps.
-    level() {
-      let s = 0;
-      for (let k = this.k0; k <= this.k1; k++) s += this.pow[k];
-      return 10 * Math.log10(s + 1e-18);
-    }
-  }
-
-  // Follows the pour from the sound level alone: learns the room level, waits for the level to jump,
-  // and calls the pour paused after the level has stayed near the room level for endWait seconds.
-  // It never ends a session. Louder sound brings it back to pouring.
-  class PourGate {
-    constructor(o = {}) {
-      this.calib = o.calib || 1.0; this.startDb = o.startDb || 8; this.endWait = o.endWait || 1.5;
-      this.phase = 'calibrating'; this.floor = null; this.samples = [];
-      this.t0 = null; this.loudSince = null; this.quietSince = null; this.pauseAt = null; this.tStart = null; this.holdUntil = 0;
-    }
-    push(t, db) {
-      if (this.t0 == null) this.t0 = t;
-      if (this.phase === 'calibrating') {
-        this.samples.push(db);
-        if (t - this.t0 >= this.calib) { this.floor = median(this.samples); this.phase = 'waiting'; }
-        return this.phase;
-      }
-      if (this.phase === 'waiting') {
-        if (db < this.floor) this.floor = 0.95 * this.floor + 0.05 * db;
-        if (db - this.floor >= this.startDb) {
-          if (this.loudSince == null) this.loudSince = t;
-          if (t - this.loudSince >= 0.25) { this.phase = 'pouring'; this.tStart = this.loudSince; this.quietSince = null; }
-        } else this.loudSince = null;
-        return this.phase;
-      }
-      if (this.phase === 'pouring') {
-        if (t < this.holdUntil) { this.quietSince = null; return this.phase; }
-        if (db - this.floor < this.startDb * 0.5) {
-          if (this.quietSince == null) this.quietSince = t;
-          if (t - this.quietSince >= this.endWait) { this.phase = 'quiet'; this.pauseAt = this.quietSince - 0.25; this.loudSince = null; }
-        } else this.quietSince = null;
-      } else if (this.phase === 'quiet') {
-        if (db - this.floor >= this.startDb) {
-          if (this.loudSince == null) this.loudSince = t;
-          if (t - this.loudSince >= 0.25) { this.phase = 'pouring'; this.quietSince = null; }
-        } else this.loudSince = null;
-      }
-      return this.phase;
-    }
-    resume(t) { this.phase = 'pouring'; this.quietSince = null; this.holdUntil = t + 2; }
   }
 
   // Collects the valid pitch readings of one pour, smooths them and finds where it ended.
@@ -550,7 +459,7 @@ const Core = (() => {
     return { level: 'far', d };
   }
 
-  return { median, makeFFT, PitchTracker, PourTrace, PourGate, fitTarget, cueFor, adjusted, tempOf, tScale };
+  return { median, makeFFT, GlideTracker, PourTrace, fitTarget, cueFor, adjusted, tempOf, tScale };
 })();
 // </core>
 </script>
@@ -558,19 +467,21 @@ const Core = (() => {
 <script>
 (function () {
 'use strict';
-const { PitchTracker, PourTrace, PourGate, fitTarget, cueFor } = Core;
+const { PourTrace, fitTarget, cueFor } = Core;
 const $ = id => document.getElementById(id);
 const KEY = 'boiler-fill-pitch-v1';
-const DEF = { fmin: 100, fmax: 3000, sens: 11, lag: 0.35, sound: true, vibrate: true, wait: 1.5, pourDb: 8, noiseCancel: true, learnBand: true };
+const DEF = { fmin: 1200, fmax: 4800, sens: 45, lag: 0.35, sound: true, vibrate: true };
+const ALG = 3;   // pitch method; readings from older methods followed the wrong sound and are kept but not used
+const mark = x => (x.alg === ALG ? x : Object.assign({}, x, { lowConf: true, old: true }));
 const isGood = s => s && typeof s.fStop === 'number' && s.fStop > 20 && s.fStop < 20000 && ['low', 'high', 'good'].includes(s.label);
 
 // ---------- storage ----------
 function load() {
   try {
     const j = JSON.parse(localStorage.getItem(KEY));
-    if (j && Array.isArray(j.sessions)) return { v: 2, sessions: j.sessions.filter(isGood).map(x => (j.v === 2 ? x : Object.assign({}, x, { lowConf: false }))), settings: Object.assign({}, DEF, j.settings), tempC: typeof j.tempC === 'number' ? j.tempC : (j.warm ? 60 : 20), unit: j.unit === 'C' ? 'C' : 'F' };
+    if (j && Array.isArray(j.sessions)) return { v: ALG, sessions: j.sessions.filter(isGood).map(mark), settings: j.v === ALG ? Object.assign({}, DEF, j.settings) : Object.assign({}, DEF, j.settings && { lag: j.settings.lag, sound: j.settings.sound, vibrate: j.settings.vibrate }), tempC: typeof j.tempC === 'number' ? j.tempC : (j.warm ? 60 : 20), unit: j.unit === 'C' ? 'C' : 'F' };
   } catch (e) { /* storage missing or empty */ }
-  return { v: 2, sessions: [], settings: Object.assign({}, DEF), tempC: 20, unit: 'F' };
+  return { v: ALG, sessions: [], settings: Object.assign({}, DEF), tempC: 20, unit: 'F' };
 }
 function persist() { try { localStorage.setItem(KEY, JSON.stringify(store)); } catch (e) { /* storage blocked */ } }
 const store = load();
@@ -578,8 +489,7 @@ const store = load();
 // ---------- state ----------
 let state = 'idle';           // idle | listening | review
 let ctx = null, stream = null, analyser = null, buf = null, wake = null;
-let profStarted = false, lastPhase = '';
-let tracker = null, trace = null, gate = null, raf = 0, t0 = 0, lastProc = 0, nextBeep = 0;
+let tracker = null, trace = null, raf = 0, t0 = 0, lastProc = 0, nextBeep = 0;
 let review = null, model = null, lastDeleted = null, clearArm = 0, lastSpec = null, curPeak = null;
 
 function refit() { model = store.sessions.some(s => !s.lowConf) ? fitTarget(store.sessions.filter(s => !s.lowConf), store.tempC) : null; }
@@ -603,7 +513,7 @@ function prep(c) {
   g.font = '11px "IBM Plex Mono", ui-monospace, monospace';
   return { g, w, h, col: colors() };
 }
-const EXAMPLE = Array.from({ length: 60 }, (_, i) => { const t = i * 0.15; const f = 230 + 170 * (1 - Math.exp(-t / 4.5)); return { t, f, s: f }; });
+const EXAMPLE = Array.from({ length: 60 }, (_, i) => { const t = i * 0.15; const f = 1900 * Math.exp(0.05 * t + 0.003 * t * t); return { t, f, s: f }; });
 
 // ---------- drawing ----------
 function drawTrace() {
@@ -651,7 +561,7 @@ function drawSpec() {
   g.strokeStyle = col.line; g.beginPath(); g.moveTo(L, h - B); g.lineTo(w - R, h - B); g.stroke();
   g.fillStyle = col.muted; g.textBaseline = 'top';
   const X = f => L + (Math.log(f / fmin) / Math.log(fmax / fmin)) * (w - L - R);
-  for (const f of [100, 200, 500, 1000, 2000]) if (f > fmin && f < fmax) { g.textAlign = 'center'; g.fillText(f, X(f), h - B + 3); g.beginPath(); g.moveTo(X(f), h - B); g.lineTo(X(f), h - B + 3); g.stroke(); }
+  for (const f of [1000, 1500, 2000, 3000, 4000, 6000]) if (f > fmin && f < fmax) { g.textAlign = 'center'; g.fillText(f, X(f), h - B + 3); g.beginPath(); g.moveTo(X(f), h - B); g.lineTo(X(f), h - B + 3); g.stroke(); }
   if (!lastSpec) { g.textAlign = 'left'; g.fillText('Start listening to see the spectrum.', L, T + 4); return; }
   const { sm, binHz } = lastSpec, k0 = Math.ceil(fmin / binHz), k1 = Math.floor(fmax / binHz);
   let mn = Infinity, mx = -Infinity;
@@ -710,7 +620,7 @@ function barUpdate(cur) {
   $('barFill').style.width = (cur ? pos(cur) * 100 : 0) + '%';
 }
 function renderModel() {
-  const S = store.sessions; updateBandNote();
+  const S = store.sessions;
   $('targetNow').textContent = model ? hz(model.mean) : '—';
   $('mTarget').textContent = model ? hz(model.mean) + ' Hz' : '—';
   $('mSpread').textContent = model ? '±' + (model.sd * 100).toFixed(1) + '%' : '—';
@@ -727,7 +637,7 @@ function renderModel() {
   S.slice().reverse().forEach(s => {
     const li = document.createElement('li');
     const when = document.createElement('span'); when.className = 'when';
-    when.textContent = new Date(s.ts).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + ' · ' + fmtTemp(Core.tempOf(s)) + (s.lowConf ? ' · noisy, not used' : '');
+    when.textContent = new Date(s.ts).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + ' · ' + fmtTemp(Core.tempOf(s)) + (s.old ? ' · old method, not used' : s.lowConf ? ' · noisy, not used' : '');
     const h = document.createElement('span'); h.className = 'hz'; h.textContent = hz(s.fStop) + ' Hz';
     const chip = document.createElement('span'); chip.className = 'chip ' + s.label; chip.textContent = s.label === 'good' ? 'right' : s.label;
     const del = document.createElement('button'); del.type = 'button'; del.className = 'del'; del.textContent = '×'; del.setAttribute('aria-label', 'Delete this pour');
@@ -737,29 +647,7 @@ function renderModel() {
   $('dataBox').value = '';
 }
 
-// ---------- search band ----------
-function bandNow() {
-  const S = store.settings; let lo = S.fmin, hi = Math.min(S.fmax, 3400), learned = false;
-  const used = store.sessions.filter(s => !s.lowConf);
-  if (S.learnBand && used.length >= 2) {
-    const vals = [];
-    for (const s of used) {
-      const k = Core.tScale(store.tempC) / Core.tScale(Core.tempOf(s));
-      (s.trace || []).forEach(p => vals.push(p[1] * k)); vals.push(s.fStop * k);
-    }
-    if (vals.length >= 12) {
-      vals.sort((a, b) => a - b);
-      const q = f => vals[Math.min(vals.length - 1, Math.floor(f * vals.length))];
-      const l = Math.max(lo, 0.8 * q(0.05)), h = Math.min(hi, 1.3 * q(0.95));
-      if (h / l >= 1.4) { lo = l; hi = h; learned = true; }
-    }
-  }
-  return { lo, hi, learned };
-}
-function updateBandNote() {
-  const b = bandNow();
-  $('bandNote').textContent = 'Searching ' + Math.round(b.lo) + ' to ' + Math.round(b.hi) + ' Hz' + (b.learned ? ', narrowed from your past pours.' : '.');
-}
+const newTracker = sr => new Core.GlideTracker(sr, { fmin: store.settings.fmin, fmax: store.settings.fmax, minScore: store.settings.sens });
 
 // ---------- mic and loop ----------
 function micError(e) {
@@ -779,7 +667,7 @@ async function openMic() {
   analyser = ctx.createAnalyser(); analyser.fftSize = 8192; analyser.smoothingTimeConstant = 0;
   src.connect(analyser);
   buf = new Float32Array(analyser.fftSize);
-  { const b = bandNow(); tracker = new PitchTracker(ctx.sampleRate, { fmin: b.lo, fmax: b.hi, minProm: store.settings.sens, useNoise: store.settings.noiseCancel }); }
+  tracker = newTracker(ctx.sampleRate);
   setMic(true, 'Mic on');
   try { if (navigator.wakeLock) wake = await navigator.wakeLock.request('screen'); } catch (e) { /* optional */ }
   return true;
@@ -796,7 +684,7 @@ function beep(dur, vol) {
   if (!ctx || !store.settings.sound) return;
   try {
     const t = ctx.currentTime, o = ctx.createOscillator(), g = ctx.createGain();
-    o.frequency.value = 3800; g.gain.setValueAtTime(0, t);
+    o.frequency.value = 8500; g.gain.setValueAtTime(0, t);
     g.gain.linearRampToValueAtTime(vol, t + 0.008); g.gain.linearRampToValueAtTime(0, t + dur);
     o.connect(g); g.connect(ctx.destination); o.start(t); o.stop(t + dur + 0.03);
   } catch (e) { /* audio refused */ }
@@ -806,40 +694,26 @@ function tick() {
   if (state !== 'listening') return;
   raf = requestAnimationFrame(tick);
   const now = (performance.now() - t0) / 1000;
-  if (now - lastProc < 0.028) return;
-  lastProc = now;
+  if (now < lastProc + tracker.dt) return;
+  lastProc = now - lastProc > 3 * tracker.dt ? now : lastProc + tracker.dt;   // keeps an even 25 frames a second
   analyser.getFloatTimeDomainData(buf);
   const r = tracker.process(buf);
-  if (!profStarted) { if (tracker.useNoise) tracker.beginProfile(); profStarted = true; }
-  const net = !!(tracker.useNoise && tracker.noise), lvl = net ? tracker.levelNet() : tracker.level();
-  const phase = gate.push(now, lvl);
-  if (lastPhase === 'calibrating' && phase !== 'calibrating') {
-    tracker.endProfile();
-    if (tracker.noise && tracker.useNoise) gate.floor = tracker.profLevel;
-  }
-  if (phase === 'pouring' && lastPhase !== 'pouring') tracker.prevK = null;
-  if (phase === 'quiet' && lastPhase !== 'quiet') trace.truncate(gate.pauseAt);
-  lastPhase = phase;
   lastSpec = { sm: tracker.sm, binHz: tracker.binHz }; curPeak = r.f;
-  const rel = gate.floor == null ? null : lvl - gate.floor;
-  const snd = rel == null ? 'measuring room' : 'sound ' + (rel >= 0 ? '+' : '') + rel.toFixed(0) + ' dB';
-  $('sigVal').textContent = snd + ' · ' + (r.f ? 'pitch +' + r.prom.toFixed(0) + ' dB, locked' : 'no pitch');
-  if (phase === 'calibrating') { setLevel('listening', 'Listening to the room', 'Stay quiet for a second.'); drawSpec(); return; }
-  if (phase === 'waiting') { setLevel('listening', 'Ready to pour', 'Pour whenever you like. I wait for the sound before I start.'); drawSpec(); return; }
-  if (phase === 'quiet') {
-    trace.push(now, null);
-    const l = trace.last();
-    setLevel('listening', 'Pour paused', l ? 'Last pitch ' + hz(l.s) + ' Hz. Tap Stop to record it, or keep pouring.' : 'No pitch found yet. Keep pouring, or tap Stop.');
-    $('pitchNow').textContent = l ? hz(l.s) : '—'; $('toGo').textContent = '—'; barUpdate(l ? l.s : null); drawTrace(); drawSpec(); return;
-  }
+  $('sigVal').textContent = r.f ? 'following the note (' + Math.round(r.prom) + ')' : 'no note (' + Math.round(r.prom) + ' of ' + store.settings.sens + ')';
+  if (r.switched) { trace.pts = []; trace.run = []; }   // it had been following an overtone
   trace.push(now, r.f);
-  const qNow = trace.pts.length >= 8 ? trace.quality(now, 2.0) : null, weak = !!(qNow && qNow.n < 4);
+  const lastP = trace.last(), qNow = trace.pts.length >= 8 ? trace.quality(now, 2.0) : null, weak = !!(qNow && qNow.n < 4);
 
   const cur = trace.current(now), rate = trace.rate(), tgt = model ? model.mean : null;
   $('pitchNow').textContent = cur ? hz(cur) : '—';
   const c = cueFor(cur, rate, tgt, store.settings.lag);
+  if (!cur && lastP) {
+    $('pitchNow').textContent = hz(lastP.s); barUpdate(lastP.s);
+    setLevel('listening', 'No note', 'Last heard ' + hz(lastP.s) + ' Hz. Keep pouring, or tap Stop to record it.');
+    $('toGo').textContent = '—'; drawTrace(); drawSpec(); return;
+  }
   if (!cur) {
-    setLevel('listening', trace.pts.length ? 'Pour' : 'Listening', trace.pts.length ? 'Lost the pitch for a moment.' : 'Start pouring. Hold the phone near the fill port.');
+    setLevel('listening', 'Listening', 'Pour whenever you like. I need a second or two of the rising note before I lock on.');
     $('toGo').textContent = '—';
   } else if (weak) {
     setLevel('listening', 'Weak signal', 'The pitch is patchy, so I am not cueing. Keep pouring; I will use it when it clears.');
@@ -875,22 +749,17 @@ async function startLive() {
   say('');
   if (!(await openMic())) return;
   trace = new PourTrace(); review = null; lastSpec = null; curPeak = null; nextBeep = 0; lastProc = 0;
-  gate = new PourGate({ startDb: store.settings.pourDb, endWait: store.settings.wait }); profStarted = false; lastPhase = '';
   t0 = performance.now();
-  setState('listening'); setLevel('listening', 'Listening to the room', 'Stay quiet for a second.');
+  setState('listening'); setLevel('listening', 'Listening', 'Pour whenever you like, with the phone near the fill port.');
   $('pitchNow').textContent = '—'; $('toGo').textContent = '—'; barUpdate(null);
   raf = requestAnimationFrame(tick);
 }
 function endSession(why) {
   cancelAnimationFrame(raf);
-  if (trace && gate && why !== 'file') {
-    if (gate.phase === 'pouring' && gate.quietSince != null) trace.truncate(gate.quietSince - 0.25);
-    else if (gate.phase === 'quiet' && gate.pauseAt != null) trace.truncate(gate.pauseAt);
-  }
   const sp = trace && trace.stopPitch();
   if (!sp || !sp.fStop) {
     closeMic(); setState('idle'); setLevel('idle', 'Ready', 'Tap Start, then pour.');
-    say('No steady pitch was found. Move the phone closer to the fill port, or lower the detection threshold in Settings.', 'warn'); drawTrace(); return;
+    say('No rising note was found. Move the phone closer to the fill port, or lower the detection strictness in Settings.', 'warn'); drawTrace(); return;
   }
   const q = trace.quality(sp.tEnd, 3.0);
   review = { low: q.low, qFrac: q.frac, qJit: q.jitter,  fStop: sp.fStop, tEnd: sp.tEnd, startF: trace.startPitch(), dur: sp.tEnd - trace.pts[0].t, src: why === 'file' ? 'file' : 'live' };
@@ -911,7 +780,7 @@ function renderReview(why) {
 }
 function addSession(label) {
   if (!review) return;
-  store.sessions.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), ts: Date.now(), fStop: +review.fStop.toFixed(1), label, tempC: store.tempC, lowConf: !!review.low, startF: review.startF ? +review.startF.toFixed(1) : null, dur: +review.dur.toFixed(1), src: review.src, trace: trace.compact() });
+  store.sessions.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), ts: Date.now(), fStop: +review.fStop.toFixed(1), label, tempC: store.tempC, alg: ALG, lowConf: !!review.low, startF: review.startF ? +review.startF.toFixed(1) : null, dur: +review.dur.toFixed(1), src: review.src, trace: trace.compact() });
   const lowSaved = !!review.low;
   persist(); refit();
   review = null; trace = null; closeMic(); setState('idle'); setLevel('idle', 'Ready', 'Tap Start, then pour.');
@@ -965,15 +834,15 @@ async function analyzeFile(file) {
     try { ({ mono, sr } = await captureByPlaying(file)); len = mono.length; }
     catch (e2) { say('This browser cannot read the sound in that file. Try a voice memo (m4a, mp3, wav) or a video recorded on this phone.', 'warn'); return; }
   }
-  { const b = bandNow(); tracker = new PitchTracker(sr, { fmin: b.lo, fmax: b.hi, minProm: store.settings.sens, useNoise: false }); }
+  tracker = newTracker(sr);
   trace = new PourTrace(); lastSpec = null; curPeak = null;
-  const N = tracker.n, hop = Math.round(sr * 0.03); let n = 0;
+  const N = tracker.n, hop = Math.round(sr * tracker.dt); let n = 0;
   for (let pos = 0; pos + N <= len; pos += hop) {
-    const r = tracker.process(mono.subarray(pos, pos + N)); trace.push((pos + N) / sr, r.f);
+    const r = tracker.process(mono.subarray(pos, pos + N)); if (r.switched) { trace.pts = []; trace.run = []; } trace.push((pos + N) / sr, r.f);
     if (++n % 40 === 0) { say('Analyzing… ' + Math.round(100 * pos / len) + '%'); await new Promise(res => setTimeout(res, 0)); }
   }
   say('');
-  if (!trace.pts.length) { setLevel('idle', 'Ready', 'Tap Start, then pour.'); say('No steady pitch found in that recording. Lower the detection threshold in Settings and try again.', 'warn'); drawTrace(); return; }
+  if (!trace.pts.length) { setLevel('idle', 'Ready', 'Tap Start, then pour.'); say('No rising note found in that recording. Lower the detection strictness in Settings and try again.', 'warn'); drawTrace(); return; }
   setState('review'); endSession('file');
 }
 
@@ -1002,7 +871,7 @@ $('btnResume').onclick = async () => {
   if (!trace) return;
   if (review && review.src === 'file') { say('A recording cannot be resumed. Discard it or mark it.'); return; }
   if (!ctx) { const keep = trace; if (!(await openMic())) return; trace = keep; }
-  const now = (performance.now() - t0) / 1000; trace.holdUntil = now + 2; if (gate) gate.resume(now); review = null; nextBeep = 0;
+  const now = (performance.now() - t0) / 1000; trace.holdUntil = now + 2; review = null; nextBeep = 0;
   setState('listening'); raf = requestAnimationFrame(tick);
 };
 $('fileIn').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) analyzeFile(f); };
@@ -1010,19 +879,15 @@ $('fileIn').onchange = e => { const f = e.target.files[0]; e.target.value = ''; 
 // settings
 const S = store.settings;
 $('fmin').value = S.fmin; $('fmax').value = S.fmax; $('sens').value = S.sens; $('lag').value = S.lag; $('sound').checked = S.sound; $('vibrate').checked = S.vibrate;
-$('wait').value = S.wait; $('pourDb').value = S.pourDb; $('noiseCancel').checked = S.noiseCancel; $('learnBand').checked = S.learnBand;
 function readSettings() {
-  const fmin = Math.max(60, Math.min(1500, +$('fmin').value || DEF.fmin)), fmax = Math.max(fmin + 100, Math.min(3400, +$('fmax').value || DEF.fmax));
-  Object.assign(S, { fmin, fmax, sens: +$('sens').value, lag: +$('lag').value, sound: $('sound').checked, vibrate: $('vibrate').checked, wait: +$('wait').value, pourDb: +$('pourDb').value, noiseCancel: $('noiseCancel').checked, learnBand: $('learnBand').checked });
-  $('sensOut').textContent = S.sens; $('lagOut').textContent = S.lag.toFixed(2); $('waitOut').textContent = S.wait.toFixed(1); $('pourDbOut').textContent = S.pourDb;
-  if (gate) { gate.endWait = S.wait; gate.startDb = S.pourDb; }
-  const b = bandNow();
-  if (tracker) { tracker.fmin = b.lo; tracker.fmax = b.hi; tracker.minProm = S.sens; tracker.useNoise = S.noiseCancel; }
-  updateBandNote();
+  const fmin = Math.max(600, Math.min(2500, +$('fmin').value || DEF.fmin)), fmax = Math.max(3000, Math.min(8000, +$('fmax').value || DEF.fmax));
+  Object.assign(S, { fmin, fmax, sens: +$('sens').value, lag: +$('lag').value, sound: $('sound').checked, vibrate: $('vibrate').checked });
+  $('sensOut').textContent = S.sens; $('lagOut').textContent = S.lag.toFixed(2);
+  if (tracker) tracker.minScore = S.sens;
   persist();
 }
-for (const id of ['fmin', 'fmax', 'sens', 'lag', 'sound', 'vibrate', 'wait', 'pourDb', 'noiseCancel', 'learnBand']) $(id).addEventListener('input', readSettings);
-$('sensOut').textContent = S.sens; $('lagOut').textContent = S.lag.toFixed(2); $('waitOut').textContent = S.wait.toFixed(1); $('pourDbOut').textContent = S.pourDb;
+for (const id of ['fmin', 'fmax', 'sens', 'lag', 'sound', 'vibrate']) $(id).addEventListener('input', readSettings);
+$('sensOut').textContent = S.sens; $('lagOut').textContent = S.lag.toFixed(2);
 
 // data
 $('btnCopy').onclick = async () => {
@@ -1034,7 +899,7 @@ $('btnCopy').onclick = async () => {
 $('btnLoad').onclick = () => {
   try {
     const j = JSON.parse($('dataBox').value), add = (j.sessions || []).filter(isGood), have = new Set(store.sessions.map(s => s.id));
-    let n = 0; for (const s of add) if (!have.has(s.id)) { store.sessions.push({ id: s.id || Date.now().toString(36) + n, ts: s.ts || Date.now(), fStop: s.fStop, label: s.label, tempC: typeof s.tempC === 'number' ? s.tempC : (s.warm ? 60 : 20), startF: s.startF || null, dur: s.dur || 0, src: s.src || 'live', lowConf: !!s.lowConf, trace: s.trace || [] }); n++; }
+    let n = 0; for (const s of add) if (!have.has(s.id)) { store.sessions.push(mark({ alg: s.alg, id: s.id || Date.now().toString(36) + n, ts: s.ts || Date.now(), fStop: s.fStop, label: s.label, tempC: typeof s.tempC === 'number' ? s.tempC : (s.warm ? 60 : 20), startF: s.startF || null, dur: s.dur || 0, src: s.src || 'live', lowConf: !!s.lowConf, trace: s.trace || [] })); n++; }
     store.sessions.sort((a, b) => a.ts - b.ts); persist(); refit(); renderModel(); renderReadoutTarget(); redraw(); say('Loaded ' + n + ' new pours.');
   } catch (e) { say('That text is not saved data from this page. Paste the JSON that Copy data produced.', 'warn'); }
 };
